@@ -640,7 +640,8 @@ impl WarpPlan {
                 };
                 if let Some(data) = &layer.data {
                     // The encoded copy a new layer is made as is compressed, and not counted.
-                    let requested = warp::requested_output_size(w, h, &fit, &self.options);
+                    let (fw, fh) = layer.scan_exif.map_or((w, h), |exif| exif.file_size(w, h));
+                    let requested = warp::requested_output_size(fw, fh, &fit, &self.options);
                     refuse_unplanned(
                         held_by_a_refit(w, h, data, requested),
                         1,

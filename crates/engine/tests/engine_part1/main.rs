@@ -12746,6 +12746,10 @@ fn georeference_refuses_fine_cell_size_before_reading_the_file() {
     assert!(rl.data.is_none(), "reopen should refuse without loading pixels");
     assert!(rl.error.as_deref().is_some_and(|e| e.contains("too large to fit as the project opens")), "{:?}", rl.error);
 
+    let fixture = Project::from_json(include_str!("../../../../schema/fixtures/scan_fit_cell_size.rgis")).unwrap();
+    let georef = fixture.maps[0].layers[0].raster.as_ref().unwrap().georef.as_ref().unwrap();
+    assert_eq!(georef["cellSize"], json!(7.5));
+
     std::fs::remove_dir_all(&dir).ok();
 }
 
