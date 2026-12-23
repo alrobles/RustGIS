@@ -8163,6 +8163,19 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     let mut out = Vec::new();
     // Members that couldn't be read are skipped, and said in the first layer's report.
     let mut skipped: Vec<String> = left_inside.into_inner();
+    // Members whose expanded size passes the member, archive or per-file limit, reported with
+    // `LossCode::DroppedOverLimit` while the other members still open (#5515).
+    let mut over_limit: Vec<String> = Vec::new();
+    let group_over_limit = |parts: &[Option<&crate::zip::Entry>]| -> Option<String> {
+        let mut room = inflated.get();
+        for part in parts.iter().flatten() {
+            if let Some(why) = crate::zip::over_limit(part, room) {
+                return Some(why);
+            }
+            room -= usize::try_from(part.size).unwrap_or(usize::MAX);
+        }
+        None
+    };
     // KML and KMZ members with ground overlays, which aren't drawn from a zip: each, and how many.
     let mut overlays_left: Vec<(String, usize)> = Vec::new();
     for n in shps {
@@ -8170,7 +8183,11 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             skipped.push(format!("{n} (past the {MAX_ZIP_LAYERS}-layer limit)"));
             // Its `.dbf` goes with it, as a read one's does: it isn't a table of its own.
             if let Some(dbf) = take(&mut entries, &stem(&n), "dbf") {
-                check(&dbf)?;
+                if let Some(why) = crate::zip::over_limit(&dbf, inflated.get()) {
+                    over_limit.push(why);
+                } else {
+                    check(&dbf)?;
+                }
             }
             continue;
         }
@@ -8182,13 +8199,23 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         };
         // Never so: the `.shp` named is this stem's only one, as the names were checked above.
         let Some(shp) = take(&mut entries, &base, "shp") else {
-            check(&dbf)?;
+            if let Some(why) = crate::zip::over_limit(&dbf, inflated.get()) {
+                over_limit.push(why);
+            } else {
+                check(&dbf)?;
+            }
             skipped.push(format!("{n} (no .shp beside it)"));
             continue;
         };
         let shx = take(&mut entries, &base, "shx");
-        let prj = take_whole(&mut entries, &base, "prj")?.map(|b| String::from_utf8_lossy(&b).into_owned());
-        let cpg = take_whole(&mut entries, &base, "cpg")?;
+        let prj_entry = take(&mut entries, &base, "prj");
+        let cpg_entry = take(&mut entries, &base, "cpg");
+        if let Some(why) = group_over_limit(&[prj_entry.as_ref(), cpg_entry.as_ref(), shx.as_ref(), Some(&shp), Some(&dbf)]) {
+            over_limit.push(why);
+            continue;
+        }
+        let prj = prj_entry.map(|e| inflate(&e)).transpose()?.map(|b| String::from_utf8_lossy(&b).into_owned());
+        let cpg = cpg_entry.map(|e| inflate(&e)).transpose()?;
         // What the read holds besides its rows, refused for the budget before it is inflated: the
         // `.shx`, and the two members' windows. A read refused for the budget leaves its members
         // unchecked, as [`read_zip_shapefile`] does.
@@ -8245,14 +8272,24 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         if out.len() >= MAX_ZIP_LAYERS {
             // Its `.mid` goes with it, checked as a read one's is.
             if let Some(mid) = take(&mut entries, &stem(&n), "mid") {
-                check(&mid)?;
+                if let Some(why) = crate::zip::over_limit(&mid, inflated.get()) {
+                    over_limit.push(why);
+                } else {
+                    check(&mid)?;
+                }
             }
             continue;
         }
         let base = stem(&n);
         let name = Path::new(&n).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
-        let mif = take_whole(&mut entries, &base, "mif")?.unwrap_or_default();
-        let mid = take_whole(&mut entries, &base, "mid")?;
+        let mif_entry = take(&mut entries, &base, "mif");
+        let mid_entry = take(&mut entries, &base, "mid");
+        if let Some(why) = group_over_limit(&[mif_entry.as_ref(), mid_entry.as_ref()]) {
+            over_limit.push(why);
+            continue;
+        }
+        let mif = mif_entry.map(|e| inflate(&e)).transpose()?.unwrap_or_default();
+        let mid = mid_entry.map(|e| inflate(&e)).transpose()?;
         match crate::mapinfo::read_bytes(&mif, mid.as_deref(), &name) {
             Ok((mut dataset, report)) => {
                 dataset.source = Some(format!("{file_name}/{n}"));
@@ -8270,9 +8307,23 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     others.sort_by(|a, b| a.name.cmp(&b.name));
     for entry in others {
         let n = entry.name.clone();
+        if let Some(why) = crate::zip::over_limit(&entry, inflated.get()) {
+            over_limit.push(why);
+            continue;
+        }
         if ext_of(&n) == "mid" {
             check(&entry)?;
             skipped.push(format!("{n} (no .mif beside it)"));
+            continue;
+        }
+        let leaf = n.rsplit('/').next().unwrap_or(&n);
+        let file_limit = max_bytes();
+        if is_delimited_name(leaf) && !is_gzip_text_name(leaf) && entry.size > file_limit {
+            over_limit.push(format!(
+                "{n} is too large: it expands to {}, past the {} file size limit",
+                size_said(entry.size, true),
+                size_said(file_limit, false)
+            ));
             continue;
         }
         let b = inflate(&entry)?;
@@ -8400,6 +8451,10 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     // its `.dbf` or past the layer limit) are checked as the others were.
     for entry in entries.iter().flatten() {
         crate::progress::check()?;
+        if let Some(why) = crate::zip::over_limit(entry, inflated.get()) {
+            over_limit.push(why);
+            continue;
+        }
         check(entry)?;
     }
     // At most this many skipped members are named; the rest are counted.
@@ -8415,6 +8470,8 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         }
     };
     let mut skipped = cap(skipped);
+    let over_limit_count = over_limit.len();
+    let over_limit = cap(over_limit);
     let mut geotiffs = geotiffs.into_inner();
     geotiffs.sort();
     let mut ctl_dats = ctl_dats.into_inner();
@@ -8447,8 +8504,10 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         format!("{count} {what} drawn from inside a zip, in {}; unzip it and add the KML to draw them", names.join(", "))
     });
     if out.is_empty() {
-        let why = if skipped.is_empty() { String::new() } else { format!(": {}", skipped.join("; ")) };
-        let hint = if skipped.is_empty() && overlays.is_none() {
+        let mut reasons = skipped;
+        reasons.extend(over_limit);
+        let why = if reasons.is_empty() { String::new() } else { format!(": {}", reasons.join("; ")) };
+        let hint = if reasons.is_empty() && overlays.is_none() {
             "; unzip it and add a supported file (rename delimited text to .txt if it was not recognised)"
         } else {
             ""
@@ -8487,6 +8546,15 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             .report
             .messages
             .push(format!("{file_name}: encoding was ignored because the archive has no readable Shapefile or dBASE data"));
+    }
+    if let Some(first) = out.first_mut()
+        && !over_limit.is_empty()
+    {
+        let what = if over_limit_count == 1 { "member" } else { "members" };
+        first.report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedOverLimit,
+            format!("{file_name}: skipped {over_limit_count} {what} past the size limit: {}", over_limit.join("; ")),
+        ));
     }
     if let Some(first) = out.first_mut()
         && !skipped.is_empty()
@@ -17246,6 +17314,97 @@ mod tests {
         assert!(e.contains("p.shp is too large: it expands to 1536 MiB"), "{e}");
         let e = read_zip("p.zip", &claiming(&[("p.shp", 0x2000_0000), ("p.dbf", 0x3000_0000)])).unwrap_err().to_string();
         assert!(e.contains("p.dbf is too large: it expands to") && e.contains("left to expand from this archive"), "{e}");
+    }
+
+    #[test]
+    fn a_gtfs_zip_skips_oversized_tables_and_reports_dropped_over_limit() {
+        let patch_sizes = |zip: &[u8], sizes: &[(&str, u32)]| {
+            let mut out = zip.to_vec();
+            let mut at = 0;
+            while let Some(i) = out.get(at..).and_then(|z| z.windows(4).position(|w| w == b"PK\x01\x02")).map(|i| at + i) {
+                let len = usize::from(u16::from_le_bytes([out[i + 28], out[i + 29]]));
+                let name = String::from_utf8_lossy(&out[i + 46..i + 46 + len]).into_owned();
+                if let Some((_, size)) = sizes.iter().find(|(n, _)| *n == name) {
+                    out[i + 24..i + 28].copy_from_slice(&size.to_le_bytes());
+                }
+                at = i + 46;
+            }
+            out
+        };
+
+        let gtfs = vec![
+            ("routes.txt".into(), b"route_id,route_short_name\nr1,Main\n".to_vec()),
+            ("stop_times.txt".into(), b"trip_id,stop_id\nt1,s1\n".to_vec()),
+            ("stops.txt".into(), b"stop_id,stop_name,stop_lat,stop_lon\ns1,Central,35.1,-89.9\n".to_vec()),
+            ("trips.txt".into(), b"route_id,trip_id\nr1,t1\n".to_vec()),
+        ];
+        let clean = crate::zip::write(&gtfs).unwrap();
+        let clean_layers = read_zip("transit.zip", &clean).unwrap();
+        assert_eq!(clean_layers.len(), 4);
+        assert!(clean_layers.iter().all(|(_, r)| r.messages.is_empty()));
+
+        let over_entry = patch_sizes(&clean, &[("stop_times.txt", 1033u32 << 20)]);
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("transit.zip");
+        std::fs::write(&zip_path, &over_entry).unwrap();
+        let file = std::fs::File::open(&zip_path).unwrap();
+        for read in [
+            read_zip_layers("transit.zip", &over_entry, &CsvOptions::default()).unwrap(),
+            read_zip_layers_file("transit.zip", &file, &CsvOptions::default(), None).unwrap(),
+        ] {
+            let names: Vec<&str> = read.iter().map(|l| l.dataset.name.as_str()).collect();
+            assert_eq!(names, ["routes", "stops", "trips"]);
+            let over_notes: Vec<_> =
+                read[0].report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).collect();
+            assert_eq!(over_notes.len(), 1, "{:?}", read[0].report.messages);
+            let text = &over_notes[0].text;
+            assert!(text.contains("stop_times.txt") && text.contains("1033 MiB") && text.contains("1024 MiB"), "{text}");
+        }
+
+        // Archive-total limit: `b.txt` fits MAX_ENTRY but exceeds remaining MAX_TOTAL; `c.txt` still opens.
+        let total_files =
+            vec![("a.txt".into(), b"id\n1\n".to_vec()), ("b.txt".into(), b"id\n2\n".to_vec()), ("c.txt".into(), b"id\n3\n".to_vec())];
+        let over_total = patch_sizes(&crate::zip::write(&total_files).unwrap(), &[("b.txt", crate::zip::MAX_TOTAL as u32)]);
+        let read = read_zip_layers("total.zip", &over_total, &CsvOptions::default()).unwrap();
+        assert_eq!(read.iter().map(|l| l.dataset.name.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        let text = &read[0].report.messages.iter().find(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).unwrap().text;
+        assert!(text.contains("b.txt") && text.contains("left to expand from this archive"), "{text}");
+
+        // Per-file `max_bytes()` limit skips oversized non-gzip delimited tables while opening smaller ones.
+        let big_rows = format!("id,name\n{}", "1,abcdef\n".repeat(32));
+        let limited_zip =
+            crate::zip::write(&[("big.csv".into(), big_rows.into_bytes()), ("small.csv".into(), b"id\n1\n".to_vec())]).unwrap();
+        let read = with_max_bytes(128, || {
+            read_zip_source(
+                "limited.zip",
+                &limited_zip[..],
+                &CsvOptions::default(),
+                &mut csv_memory_budget(),
+                None,
+                &mut ZipRows::reserve(),
+            )
+        })
+        .unwrap();
+        assert_eq!(read.iter().map(|l| l.dataset.name.as_str()).collect::<Vec<_>>(), ["small"]);
+        let text = &read[0].report.messages.iter().find(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).unwrap().text;
+        assert!(text.contains("big.csv") && text.contains("file size limit"), "{text}");
+
+        // Corrupt small member alongside oversized member still fails the archive.
+        let corrupt = patch_sizes(&wrong_crc(&gtfs, "stops.txt"), &[("stop_times.txt", 1033u32 << 20)]);
+        let err = read_zip("transit.zip", &corrupt).unwrap_err().to_string();
+        assert!(err.contains("stops.txt is damaged (checksum mismatch)"), "{err}");
+
+        // Mixed Shapefile zip: `small` opens while oversized `big` is reported as DroppedOverLimit.
+        let mut ds = Dataset::new("small", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Int(1)]);
+        let (small_parts, _) = shapefile_parts(&ds).unwrap();
+        let mut mixed: Vec<(String, Vec<u8>)> = small_parts.iter().map(|(e, b)| (format!("small.{e}"), b.clone())).collect();
+        mixed.extend(small_parts.iter().map(|(e, b)| (format!("big.{e}"), b.clone())));
+        let mixed_zip = patch_sizes(&crate::zip::write(&mixed).unwrap(), &[("big.shp", 0x6000_0000)]);
+        let read = read_zip_layers("mixed.zip", &mixed_zip, &CsvOptions::default()).unwrap();
+        assert_eq!(read.iter().map(|l| l.dataset.name.as_str()).collect::<Vec<_>>(), ["small"]);
+        let text = &read[0].report.messages.iter().find(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).unwrap().text;
+        assert!(text.contains("big.shp") && text.contains("1536 MiB"), "{text}");
     }
 
     /// A zipped Shapefile's rows are held to the whole-read budget at what its layer keeps: a wide
