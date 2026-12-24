@@ -2283,13 +2283,14 @@ or GeoTIFF export keeps; a later step in a chain names it again.
 Slope, aspect and hillshade keep a missing centre cell as NoData. By default (`"computeEdges": true`),
 at the raster boundary they use the nearest edge cell for a neighbour outside the grid, and replace
 an invalid neighbour inside the grid with the centre cell's elevation. A notice names the function
-and counts the valid output cells using each treatment; a cell can appear in both counts. Pass
-`"computeEdges": false` on `raster.function` or a `raster.functionChain` step to leave any cell
-whose 3 × 3 window leaves the grid or meets NoData without a value instead (matching `gdaldem`'s
+and counts the valid output cells using each treatment; a cell can appear in both counts. The
+Function Editor keeps this default edge treatment. Pass `"computeEdges": false` in
+`raster.function` or a `raster.functionChain` step's command parameters to leave any cell whose
+3 × 3 window leaves the grid or meets NoData without a value instead (matching `gdaldem`'s
 default), with no boundary substitution notice; cells with a full valid 3 × 3 window give the same
-result bit for bit. These choices also apply in the Function Editor. A function run in blocks counts
-only kept output cells. For an intermediate terrain step in a tiled chain, the notice gives an upper
-bound that can include repeated margin evaluations needed by later steps; it says when this applies.
+result bit for bit. A function run in blocks counts only kept output cells. For an intermediate
+terrain step in a tiled chain, the notice gives an upper bound that can include repeated margin
+evaluations needed by later steps; it says when this applies.
 
 Slope, aspect and hillshade need the cell size in the elevation's unit. On a projected DEM the
 cell size is taken as it is, so elevations must be in the same unit as the coordinates (feet
