@@ -126,9 +126,9 @@ pub struct Workflow {
     /// residuals and CRS note show beside the points while the table still holds them.
     georef_fit: Option<(String, String, GeorefRows)>,
     /// The fit the active scan keeps, made again to place its file's pixels on the map (#5493): the layer's instance, the
-    /// saved fit it was made from, and the placement (none when that fit can't be made). Made once per saved fit, not per
-    /// frame, as a fit of many points is not cheap.
-    georef_kept: Option<(u64, Value, Option<std::sync::Arc<rustgis_engine::cmd::imagery::KeptFit>>)>,
+    /// saved fit it was made from, and the placement or why it can't be made (its error, which the pane says). Made once
+    /// per saved fit, not per frame, as a fit of many points is not cheap.
+    georef_kept: Option<(u64, Value, Result<std::sync::Arc<rustgis_engine::cmd::imagery::KeptFit>, String>)>,
     pub pick: Option<Pick>,
     pub result: Option<Value>,
     pub error: Option<String>,
@@ -568,11 +568,72 @@ fn georef_points(rows: &[(bool, [String; 4])]) -> Result<Vec<Value>, (usize, usi
         .collect()
 }
 
+/// The points a layer's saved fit was made with, as the table's rows, the system its x and y are in
+/// and the transformation's label, when the fit can say them all (#5625). `None` when it can't — a
+/// fit that doesn't parse isn't seeded halfway, and points whose system can't be read aren't guessed.
+fn georef_seed_rows(saved: &Value) -> Option<(GeorefRows, Crs, Option<String>)> {
+    let crs = match saved.get("pointsCrs") {
+        None | Some(Value::Null) => Crs::LonLat,
+        Some(Value::String(t)) => Crs::parse(t).ok()?,
+        Some(v) => v.as_u64().and_then(|c| u32::try_from(c).ok()).and_then(Crs::from_epsg)?,
+    };
+    let points = saved.get("points")?.as_array()?;
+    if points.is_empty() {
+        return None;
+    }
+    // A thousandth of a pixel is finer than a click resolves, and keeps the cell short (as `georef_pick`).
+    let pixel = |v: f64| ((v * 1e3).round() / 1e3).to_string();
+    let mut rows = Vec::with_capacity(points.len());
+    for p in points {
+        let e = p.as_array().filter(|e| e.len() == 4 || e.len() == 5)?;
+        let num = |i: usize| e.get(i).and_then(Value::as_f64).filter(|x| x.is_finite());
+        let on = match e.get(4) {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            Some(v) => match v.as_f64() {
+                Some(x) if x == 0.0 || x == 1.0 => x == 1.0,
+                _ => return None,
+            },
+        };
+        rows.push((on, [pixel(num(0)?), pixel(num(1)?), crate::georefcrs::written(crs, num(2)?), crate::georefcrs::written(crs, num(3)?)]));
+    }
+    // The transform's id as the pane's label; a fit that names none (or one this pane doesn't know) leaves the choice.
+    let transform = saved.get("transform").and_then(Value::as_str).and_then(|t| {
+        let id = rustgis_engine::analysis::georef::Kind::parse(t)?.id();
+        GEOREF_CHOICES.iter().find(|(_, cid)| *cid == id).map(|(label, _)| (*label).to_string())
+    });
+    Some((rows, crs, transform))
+}
+
+/// Fills an empty Georeference table with the points the layer's saved fit was made with (#5625), so
+/// "Apply again" starts from them. Points already typed are never replaced.
+fn georef_seed(app: &mut RustGisApp, key: (u64, u64)) {
+    if !app.workflow.georef.is_empty() {
+        return;
+    }
+    let Some(saved) = raster_of(app.session.map(), key).and_then(|l| l.raster.as_ref()).and_then(|r| r.georef.as_ref()) else {
+        return;
+    };
+    let Some((rows, crs, transform)) = georef_seed_rows(saved) else { return };
+    let w = &mut app.workflow;
+    w.georef = rows;
+    w.georef_table_crs = Some(crs);
+    if let Some(t) = transform {
+        w.transform = t;
+    }
+}
+
 /// Whether the latest fit was asked of this layer, transformation and table, so its residuals still belong to it.
 fn georef_fitted(app: &RustGisApp) -> bool {
     app.workflow.georef_fit.as_ref().is_some_and(|(layer, transform, rows)| {
         *layer == app.workflow.layer && *transform == app.workflow.transform && *rows == app.workflow.georef
     })
+}
+
+/// Whether the raster's grid spans a whole turn of longitude: drawn on every copy of the world, so a
+/// point on it wraps back into ±180° rather than landing past the edge (#5324, #5625).
+fn whole_turn_grid(r: &rustgis_engine::data::raster::Raster) -> bool {
+    r.turn_cols().is_some_and(|turn| f64::from(r.width) >= turn - 0.5)
 }
 
 /// The table's rows as marks on the map while the Georeference section shows (#5324).
@@ -588,19 +649,23 @@ pub(crate) fn georef_marks(app: &RustGisApp) -> Vec<crate::georefmarks::Mark> {
     let kept = layer
         .and_then(|r| r.georef.as_ref())
         .and_then(|saved| app.workflow.georef_kept.as_ref().filter(|(_, held, _)| held == saved))
-        .and_then(|(_, _, fit)| fit.clone());
+        .and_then(|(_, _, made)| made.as_ref().ok().cloned());
     let raster = layer.filter(|r| r.georef.is_none()).and_then(|r| r.data.as_ref());
+    // The pixels on the map are the file's, or a fitted scan's warp's: a grid a whole turn wide is drawn on every copy
+    // of the world, so its points go back onto the map wrapped. A partial one is drawn only where it lies.
+    let shown = layer.and_then(|r| r.data.as_ref());
+    let whole_turn = shown.is_some_and(|r| whole_turn_grid(r));
     let image_at = |col: f64, row: f64| {
-        if let Some(fit) = &kept {
-            return fit.lonlat_of(col, row);
-        }
-        let r = raster?;
-        let (c, rw) = r.display_position(col, row);
-        // Not noted: drawing places no data.
-        let at = r.transformer().to_lonlat_unnoted(r.transform.to_world(c, rw))?;
+        let at = if let Some(fit) = &kept {
+            fit.lonlat_of(col, row)?
+        } else {
+            let r = raster?;
+            let (c, rw) = r.display_position(col, row);
+            // Not noted: drawing places no data.
+            r.transformer().to_lonlat_unnoted(r.transform.to_world(c, rw))?
+        };
         // `pixel_position` wraps a click on another copy of the world onto the scan; a grid that is a whole turn is drawn
-        // on every copy, so its point goes back onto the map. A partial one is drawn only where it lies.
-        let whole_turn = r.turn_cols().is_some_and(|turn| f64::from(r.width) >= turn - 0.5);
+        // on every copy, so its point goes back onto the map.
         Some(if whole_turn { rustgis_engine::geom::Coord::new(crate::mapmenu::wrap_lon(at.x), at.y) } else { at })
     };
     let residuals = app.workflow.result.as_ref().filter(|_| georef_fitted(app)).and_then(|r| r["residuals"].as_array());
@@ -618,9 +683,17 @@ fn refresh_kept_fit(app: &mut RustGisApp) {
     // Compared by value (at most a thousand points a frame): the saved fit is copied only when it is another one.
     if app.workflow.georef_kept.as_ref().is_none_or(|(i, held, _)| *i != id || held != saved) {
         let saved = saved.clone();
-        let fit = rustgis_engine::cmd::imagery::KeptFit::of(&saved).ok().map(std::sync::Arc::new);
-        app.workflow.georef_kept = Some((id, saved, fit));
+        let made = rustgis_engine::cmd::imagery::KeptFit::of(&saved).map(std::sync::Arc::new);
+        app.workflow.georef_kept = Some((id, saved, made));
     }
+}
+
+/// Why the active scan's kept fit can't be made again, while the pane shows its saved one (#5625): the image
+/// points then aren't drawn, and this is said rather than dropped.
+fn georef_kept_unmade(app: &RustGisApp) -> Option<String> {
+    let saved = georef_active_raster(app)?.raster.as_ref()?.georef.as_ref()?;
+    let (_, _, made) = app.workflow.georef_kept.as_ref().filter(|(_, held, _)| held == saved)?;
+    made.as_ref().err().cloned()
 }
 
 /// The column and row of a place clicked on a layer's image, in its file's pixels as
@@ -636,8 +709,12 @@ fn image_position(app: &mut RustGisApp, c: rustgis_engine::geom::Coord) -> Resul
         }
         let id = layer.map(|l| l.id).ok_or_else(|| tl!("Choose a raster layer").to_string())?;
         // The pane's cached fit is used while it matches the layer's saved fit; otherwise the engine makes it for this click.
-        if let Some(kept) =
-            app.workflow.georef_kept.as_ref().filter(|(_, held, _)| raster.georef.as_ref() == Some(held)).and_then(|k| k.2.clone())
+        if let Some(kept) = app
+            .workflow
+            .georef_kept
+            .as_ref()
+            .filter(|(_, held, _)| raster.georef.as_ref() == Some(held))
+            .and_then(|k| k.2.as_ref().ok().cloned())
         {
             return kept.file_of(c.x, c.y);
         }
@@ -1150,6 +1227,9 @@ fn georef_layer_picked(app: &mut RustGisApp, picked: &str) {
             forget_georef_answer(&mut app.workflow);
             app.workflow.layer = picked.to_string();
             app.workflow.georef_owner = Some(key);
+            // A fitted scan's empty table opens with the points its fit was made with (#5625), before
+            // `georef_claim` would let the empty table go.
+            georef_seed(app, key);
             georef_claim(app);
         }
         None => {
@@ -1240,6 +1320,8 @@ fn show_georeference(app: &mut RustGisApp, key: (u64, u64)) -> Result<(), String
     }
     w.section = "georeference";
     w.layer = name;
+    // A fitted scan's table opens with the points its fit was made with, so Apply again starts from them (#5625).
+    georef_seed(app, key);
     app.ui.open_right(crate::RightPane::Workflows);
     Ok(())
 }
@@ -2817,6 +2899,11 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 .small()
                 .weak(),
             );
+            // A kept fit that can't be made again draws no image points: said, with the engine's reason (#5625).
+            if let Some(why) = georef_kept_unmade(app) {
+                let note = crate::i18n::fmt("The saved fit can't be made again, so image points aren't drawn: {why}", &[("why", &why)]);
+                ui.label(egui::RichText::new(note).small().color(t.amber));
+            }
             // In the map's own system on a flat map, so the raster fills the view as drawn.
             if ui.button(tl!("Fit To Map View")).clicked() {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -5091,6 +5178,24 @@ mod tests {
         assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("doesn't say the size")), "{:?}", app.workflow.error);
     }
 
+    /// #5625: a kept fit that can't be made again is said, with the engine's reason, rather than the
+    /// missing image points passing without a word.
+    #[test]
+    fn a_kept_fit_that_cant_be_made_again_says_why() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        app.session.map_mut().layer_mut(a).unwrap().raster.as_mut().unwrap().georef = Some(json!({"transform": "affine"}));
+        refresh_kept_fit(&mut app);
+        let why = georef_kept_unmade(&app).expect("the reason the fit can't be made is kept");
+        assert!(why.contains("size"), "{why}");
+        assert!(georef_marks(&app).iter().all(|m| m.image.is_none()), "no image points without the fit");
+        // A fit that makes again says nothing.
+        app.session.map_mut().layer_mut(a).unwrap().raster.as_mut().unwrap().georef = None;
+        refresh_kept_fit(&mut app);
+        assert_eq!(georef_kept_unmade(&app), None);
+    }
+
     /// A 40 × 20 scan from a file, fitted in its own layer (`keepSource`) with its corners a hundredth of a degree a pixel
     /// apart from (10, 50): the app, the layer's id and the folder to remove at the end.
     fn fitted_plate(tag: &str) -> (RustGisApp, u32, std::path::PathBuf) {
@@ -5257,7 +5362,7 @@ mod tests {
             p[2] = json!(p[2].as_f64().unwrap() + 1.0);
         }
         let other = rustgis_engine::cmd::imagery::KeptFit::of(&moved).unwrap();
-        app.workflow.georef_kept = Some((instance, saved, Some(std::sync::Arc::new(other))));
+        app.workflow.georef_kept = Some((instance, saved, Ok(std::sync::Arc::new(other))));
         let err = image_position(&mut app, here).unwrap_err();
         assert!(err.contains("outside the image"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
@@ -5331,6 +5436,8 @@ mod tests {
         let (mut app, id, dir) = fitted_plate("kept-marks");
         app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
         refresh_kept_fit(&mut app);
+        // Opening seeded the table with the fit's own points (#5625): these two rows are the ones placed here.
+        app.workflow.georef.clear();
         // Pixel (10, 5) is at (10.1, 49.95); the second row, on the same map point, is another pixel.
         app.workflow.georef.push((true, ["10".into(), "5".into(), "10.1".into(), "49.95".into()]));
         app.workflow.georef.push((false, ["20".into(), "10".into(), "10.2".into(), "49.9".into()]));
@@ -5352,6 +5459,69 @@ mod tests {
         refresh_kept_fit(&mut app);
         assert!(app.workflow.georef_kept.is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #5625: reopening a fitted scan fills the table with the points its fit was made with, in their
+    /// system and with its transformation, so Apply again starts from them; points already typed stay.
+    #[test]
+    fn reopening_a_fitted_scan_seeds_the_table_with_its_saved_points() {
+        let (mut app, id, dir) = fitted_plate("seed-fit");
+        app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        assert_eq!(app.workflow.georef.len(), 4, "the saved fit's points seed the table on open");
+        assert_eq!(app.workflow.georef[0].1, ["0", "0", "10.0000000", "50.0000000"].map(String::from));
+        assert!(app.workflow.georef.iter().all(|(on, _)| *on), "every saved point is on");
+        assert_eq!(app.workflow.georef_table_crs, Some(Crs::LonLat));
+        assert_eq!(app.workflow.transform, "Affine");
+        // Points typed since are never replaced by the seed.
+        app.workflow.georef.clear();
+        app.workflow.georef.push((true, ["1".into(), "1".into(), "2".into(), "3".into()]));
+        app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        assert_eq!(app.workflow.georef.len(), 1, "typed points are kept");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #5625: a saved fit's points seed rows with their switch and read in the system they are in;
+    /// a fit that can't say them all seeds nothing.
+    #[test]
+    fn saved_fit_points_seed_rows_with_their_switch_and_system() {
+        let saved = json!({"points": [[1.5, 2.5, 10.25, 50.5], [3, 4, 11, 51, false], [5, 6, 12, 52, 0], [7, 8, 13, 53, 1]], "transform": "affine", "pointsCrs": "EPSG:4326"});
+        let (rows, crs, transform) = georef_seed_rows(&saved).expect("the fit seeds");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0], (true, ["1.5", "2.5", "10.2500000", "50.5000000"].map(String::from)));
+        assert_eq!((rows[1].0, rows[2].0, rows[3].0), (false, false, true), "false, 0 and 1 are the switches");
+        assert_eq!((crs, transform.as_deref()), (Crs::LonLat, Some("Affine")));
+        // No points, a malformed point, or a system that can't be read: nothing is seeded.
+        assert!(georef_seed_rows(&json!({"transform": "affine"})).is_none());
+        assert!(georef_seed_rows(&json!({"points": [[1, 2, 3]], "pointsCrs": "EPSG:4326"})).is_none());
+        assert!(georef_seed_rows(&json!({"points": [[1, 2, 3, 4]], "pointsCrs": "not a crs"})).is_none());
+    }
+
+    /// #5625: on a fitted scan whose warp is a whole turn of longitude, an image point the fit puts
+    /// past ±180° is marked wrapped back onto the world, as the unfitted path does.
+    #[test]
+    fn an_image_point_on_a_whole_turn_fit_is_marked_wrapped() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        // The warp's grid: one turn of Web Mercator, as a world scan's fit makes.
+        let world = rustgis_engine::geom::MERCATOR_R * std::f64::consts::PI;
+        let turn = world * 2.0;
+        let gt = GeoTransform { origin_x: -world, origin_y: world, pixel_width: turn / 360.0, pixel_height: -turn / 180.0 };
+        let r = Raster::new("warp", 360, 180, vec![vec![0.0; 360 * 180]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("warp", rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+        // The kept fit: pixel (40, 0) sits at longitude 190°, a whole turn's worth of grid wraps it to -170°.
+        let saved = json!({
+            "points": [[0, 0, -170, 0], [40, 0, 190, 0], [0, 20, -170, 10], [40, 20, 190, 10]],
+            "transform": "affine", "pointsCrs": "EPSG:4326", "crs": "EPSG:3857", "sourceFileSize": [40, 20],
+        });
+        let layer = app.session.map_mut().layer_mut(id).unwrap();
+        layer.raster.as_mut().unwrap().georef = Some(saved);
+        app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        refresh_kept_fit(&mut app);
+        // The saved fit seeds the table on open (#5625): one row of it is the point past ±180°.
+        app.workflow.georef.clear();
+        app.workflow.georef.push((true, ["40".into(), "0".into(), "1".into(), "2".into()]));
+        let at = georef_marks(&app)[0].image.expect("the point is on the image");
+        assert!((at.x + 170.0).abs() < 1e-6 && at.y.abs() < 1e-6, "{at:?}");
     }
 
     /// #5324: the map points need no scan, so they stay when the layer is gone and only the image points are left out.

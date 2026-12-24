@@ -75,7 +75,8 @@ fn place_in(crs: Crs, target: &rustgis_engine::data::raster::Transformer, at: Co
     target.from_lonlat(at).filter(|c| c.x.is_finite() && c.y.is_finite())
 }
 
-fn written(crs: Crs, v: f64) -> String {
+/// A coordinate as the table's cell holds it: seven decimals in degrees, three in a projected system.
+pub(crate) fn written(crs: Crs, v: f64) -> String {
     if is_degrees(crs) { format!("{v:.7}") } else { format!("{v:.3}") }
 }
 
