@@ -33,30 +33,8 @@ fn fitted(map: &Map, h: f32) -> legend::Fitted {
     fitted.expect("a legend is fitted")
 }
 
-/// The rows `rows` from `at` on counted by the layer or heading each belongs to, as the drawing
-/// counts what a legend too tall for its box leaves out.
-fn left_out_from(rows: &[LegendRow], at: usize) -> Vec<(String, usize)> {
-    let mut out: Vec<(String, usize)> = Vec::new();
-    let mut current = "";
-    for row in &rows[at..] {
-        match row {
-            LegendRow::Break | LegendRow::OneRow | LegendRow::Under => continue,
-            LegendRow::Plain(l, ..) | LegendRow::Class(l, ..) | LegendRow::Sizes(l, ..) | LegendRow::Heat(l, ..) => {
-                current = l.name.as_str();
-            }
-            LegendRow::Head(name) | LegendRow::Heading(name) => current = name.as_ref(),
-            LegendRow::Picture(_) => {}
-        }
-        match out.iter_mut().find(|(n, _)| n.as_str() == current) {
-            Some((_, c)) => *c += 1,
-            None => out.push((current.to_string(), 1)),
-        }
-    }
-    out
-}
-
 /// Where the one column of `map`'s legend in a box `h` points tall at 1:1 stops: its first row it
-/// leaves undrawn, counted as [`legend::legend_column`] counts it.
+/// leaves undrawn.
 fn column_stop(map: &Map, opts: &LegendOptions, h: f32) -> usize {
     let rows = legend::legend_rows(map, None, opts);
     let sides = legend::symbol_sides(&rows, opts.scale);
@@ -79,15 +57,59 @@ fn column_stop(map: &Map, opts: &LegendOptions, h: f32) -> usize {
 #[test]
 fn a_too_tall_legend_counts_the_rows_it_left_out_by_layer() {
     let map = rasters("Alpha", 8, "Beta", 20);
-    let opts = opts(true);
+    // Beta shows under a label of its own; its dropped rows still count under its name.
+    let labels: &'static std::collections::BTreeMap<String, String> =
+        Box::leak(Box::new(std::collections::BTreeMap::from([("Beta".to_string(), "Second raster".to_string())])));
+    let mut opts = opts(true);
+    opts.labels = labels;
     let total = legend::legend_rows(&map, None, &opts).len();
-    // Room for about half its rows.
-    let h = (total / 2) as f32 * LEGEND_ROW;
-    let f = fitted(&map, h);
-    assert!(f.too_tall, "{f:?}");
-    let stop = column_stop(&map, &opts, h);
-    assert!(stop > 0 && stop < total, "{stop} of {total}");
-    let rows = legend::legend_rows(&map, None, &opts);
-    assert_eq!(f.left_out, left_out_from(&rows, stop));
-    assert!(f.left_out.iter().all(|(name, _)| name == "Alpha" || name == "Beta"), "{:?}", f.left_out);
+    assert_eq!(total, 30, "Alpha's head and 8 classes, then Beta's head and 20");
+    let mut seen = Vec::new();
+    for h_rows in [total / 2, 9] {
+        // Room for `h_rows` of its rows.
+        let h = h_rows as f32 * LEGEND_ROW;
+        let f = fitted(&map, h);
+        assert!(f.too_tall, "{f:?}");
+        let stop = column_stop(&map, &opts, h);
+        assert!(stop > 0 && stop < total, "{stop} of {total}");
+        // Every dropped row counts once.
+        assert_eq!(f.left_out.iter().map(|(_, n)| n).sum::<usize>(), total - stop);
+        seen.push((stop, f.left_out));
+    }
+    // Half the rows leaves Beta's last 15 classes; nine rows leaves its head and all 20 classes,
+    // counted under "Beta" though its head shows "Second raster".
+    assert_eq!(seen, vec![(15, vec![("Beta".to_string(), 15)]), (9, vec![("Beta".to_string(), 21)])]);
+}
+
+/// `left_out_rows` groups dropped rows by the layer's own name: a head's label or count is
+/// display only, a picture takes the head before it, and the empty name `in_one_row` lays counts
+/// under none.
+#[test]
+fn left_out_rows_counts_by_the_layers_own_name() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+    let mut map = Map::new("m");
+    let mut d = Dataset::new("b", GeometryType::Point, vec![Field::new("g", FieldType::Text)]);
+    d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Text("x".into())]);
+    map.add_dataset(d);
+    let layer = &map.layers[0];
+    let picture = std::sync::Arc::new(rustgis_tiles::cache::Payload::Image(Pixmap::new(4, 4).unwrap()));
+    let rows = vec![
+        LegendRow::Head("Display (3)".into(), Some("b")),
+        LegendRow::Plain(layer, "anything".into(), None),
+        LegendRow::Head("web".into(), Some("web")),
+        LegendRow::Picture(picture),
+        LegendRow::Head("".into(), None),
+        LegendRow::Heading("Block".into()),
+    ];
+    // The head and its row count under the layer's own name "b", not the shown "Display (3)";
+    // the picture under its head's "web"; the empty name counts under none; the heading under
+    // its text.
+    assert_eq!(
+        legend::left_out_rows(&rows, &[0, 1, 2, 3, 4, 5]),
+        vec![("b".to_string(), 2), ("web".to_string(), 2), ("Block".to_string(), 1)]
+    );
+    // A picture whose head wasn't dropped still finds it in `rows`; one with no head before it
+    // belongs to no named row.
+    assert_eq!(legend::left_out_rows(&rows, &[3]), vec![("web".to_string(), 1)]);
+    assert_eq!(legend::left_out_rows(&rows[3..], &[0]), vec![("".to_string(), 1)]);
 }

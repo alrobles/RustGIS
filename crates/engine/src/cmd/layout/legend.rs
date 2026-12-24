@@ -422,14 +422,11 @@ fn dropped_rows_said(left_out: &[(String, usize)]) -> String {
     if let [(name, n)] = left_out {
         return if name.is_empty() { rows(*n) } else { format!("{}{}", rows(*n), of(name)) };
     }
-    let parts: Vec<String> = left_out
-        .iter()
-        .map(
-            |(name, n)| {
-                if name.is_empty() { rows(*n) } else { format!("{}{}", if *n == 1 { "1".to_string() } else { n.to_string() }, of(name)) }
-            },
-        )
-        .collect();
+    let mut parts: Vec<String> =
+        left_out.iter().take(10).map(|(name, n)| if name.is_empty() { rows(*n) } else { format!("{n}{}", of(name)) }).collect();
+    if left_out.len() > 10 {
+        parts.push(format!("and {} more", left_out.len() - 10));
+    }
     format!("{}: {}", rows(total), parts.join(", "))
 }
 
@@ -1652,5 +1649,9 @@ mod tests {
             said(&[cut(4, "Atlas", vec![("zones".into(), 60), (String::new(), 10), ("streams".into(), 15)])]),
             [format!("Legend \"Atlas\" (4) [85 rows: 60 of \"zones\", 10 rows, 15 of \"streams\"]: {reason}")]
         );
+        // Past ten groups the list is cut, as the legends' names are.
+        let many: Vec<(String, usize)> = (0..12).map(|i| (format!("l{i}"), 1)).collect();
+        let groups = (0..10).map(|i| format!("1 of \"l{i}\"")).collect::<Vec<_>>().join(", ");
+        assert_eq!(said(&[cut(5, "Many", many)]), [format!("Legend \"Many\" (5) [12 rows: {groups}, and 2 more]: {reason}")]);
     }
 }
