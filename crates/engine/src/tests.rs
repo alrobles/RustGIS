@@ -130,6 +130,7 @@ mod keyframe_turn;
 mod label_convert_callout;
 mod label_convert_sites;
 mod label_line_style;
+mod label_lock_pictures;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
 mod label_priority;
@@ -199,6 +200,8 @@ mod mercator_terrain;
 mod project_crs;
 #[path = "tests/shown.rs"]
 mod shown;
+#[path = "tests/terrain_edges.rs"]
+mod terrain_edges;
 
 #[path = "tests/task_reentry.rs"]
 mod task_reentry;
@@ -402,6 +405,15 @@ fn world() -> Session {
     s
 }
 
+/// [`world`] with only its cities, rivers, lakes and countries, for tests of how layers are ordered,
+/// grouped or listed, which the sample's disputed areas would only lengthen.
+fn four_layer_world() -> Session {
+    let mut s = world();
+    let id = s.map().layer_by_name("Disputed areas").unwrap().id;
+    s.map_mut().remove_layers(&[id]);
+    s
+}
+
 /// Adds a `map` template layout whose credits leave out `{date}`: the clock's date, so whole pages
 /// drawn either side of midnight would differ (#4020).
 fn map_layout(s: &mut Session) {
@@ -535,6 +547,27 @@ fn world_samples_are_copies_of_the_one_built() {
     assert_eq!(cities(&first).value(0, 0), changed);
     assert_eq!(cities(&second).value(0, 0), built, "a sample copied before the change keeps the built value");
     assert_eq!(cities(&sample::world_project()).value(0, 0), built);
+}
+
+/// The sample's disputed areas are read whole: a file that lost one would only lose its hatching.
+#[test]
+fn the_samples_disputed_areas_are_all_read() {
+    let (ds, report) = rustgis_data::io::read_geojson(sample::DISPUTED, "Disputed areas").unwrap();
+    assert_eq!((report.skipped, report.messages.len()), (0, 0), "{:?}", report.messages);
+    let name = ds.fields.iter().position(|f| f.name == "name").unwrap();
+    let names: Vec<String> = (0..ds.features.len()).map(|i| ds.features.value(i, name).to_string()).collect();
+    assert_eq!(
+        names,
+        [
+            "Aksai Chin and Shaksam Valley",
+            "Jammu and Kashmir",
+            "Gilgit-Baltistan and Azad Kashmir",
+            "Western Sahara, west of the berm",
+            "West of Essequibo River",
+            "Arunachal Pradesh",
+            "Crimea",
+        ]
+    );
 }
 
 #[test]
@@ -6434,6 +6467,8 @@ fn a_map_export_says_a_layer_drawn_without_its_cast_shadows() {
         let last = now.last().unwrap();
         assert!(last.contains("scene: its cast shadows aren't drawn") && last.contains("read in place"), "{name}: {last}");
         assert!(!last.contains("tile layer"), "{name}: {last}");
+        let coded = s.notices.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedReliefLight)).count();
+        assert_eq!(coded, now.len(), "{name}: each with its code, for --strict");
     }
     // The app's Capture To Clipboard and Export Map download (`map_png`) say it too.
     let before = said(&s).len();
@@ -6464,7 +6499,9 @@ fn every_drawing_of_the_map_says_a_layer_drawn_without_its_cast_shadows() {
     let mut r = (**rl.data.as_ref().unwrap()).clone();
     r.overview = Some((800, 600));
     rl.data = Some(std::sync::Arc::new(r));
-    let said = |s: &Session| s.notices.iter().filter(|n| n.text.contains("scene: its cast shadows aren't drawn")).count();
+    let unlit = Some(rustgis_data::loss::LossCode::DroppedReliefLight);
+    let said =
+        |s: &Session| s.notices.iter().filter(|n| n.loss == unlit && n.text.contains("scene: its cast shadows aren't drawn")).count();
     /// Removed however the test ends.
     struct Dir(std::path::PathBuf);
     impl Drop for Dir {
@@ -6518,8 +6555,11 @@ fn every_drawing_of_the_map_says_a_layer_drawn_without_its_cast_shadows() {
         s.notices.clear();
         let path = path(name);
         s.run("share.exportMap", &json!({"path": path, "width": 200, "height": 150})).unwrap();
-        let texts: Vec<&String> = s.notices.iter().map(|n| &n.text).collect();
-        assert!(texts.iter().any(|t| t.starts_with(&path) && t.contains("still being worked out")), "{name}: {texts:?}");
+        let texts: Vec<_> = s.notices.iter().map(|n| (n.loss, &n.text)).collect();
+        assert!(
+            texts.iter().any(|(loss, t)| *loss == unlit && t.starts_with(&path) && t.contains("still being worked out")),
+            "{name}: {texts:?}"
+        );
     }
     drop(hold);
 }
@@ -10070,7 +10110,7 @@ fn legend_notices_and_publications_are_as_before() {
         }
         wrong
     };
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("layout.new", &json!({"name": "Notices", "page": "a4", "orientation": "landscape"})).unwrap();
     let mut said = Vec::new();
     for (i, p) in [
@@ -10105,7 +10145,7 @@ fn legend_notices_and_publications_are_as_before() {
     let mut laid = Vec::new();
     let mut columns = Vec::new();
     for p in [json!({"sources": []}), json!({"style": "panel", "sources": []}), json!({"profile": "thesis-half", "sources": []})] {
-        let mut s = world();
+        let mut s = four_layer_world();
         let r = s.run("layout.publication", &p).unwrap();
         let layout = s.project.layouts.last().unwrap();
         columns.extend(layout.elements.iter().find_map(|e| match &e.kind {
@@ -10356,7 +10396,7 @@ fn publication_layouts_fit_their_pages() {
     use rustgis_map::layout::ElementKind;
     let dir = std::env::temp_dir().join(format!("rustgis-publication-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = world();
+    let mut s = four_layer_world();
     let piaui = json!([-46.8, -11.6, -38.5, -2.2]);
     let mut narrower = 0;
     let profiles = [
@@ -10757,7 +10797,7 @@ fn publication_layouts_locate_their_area() {
     use rustgis_map::layout::{ElementKind, FrameShape};
     let dir = std::env::temp_dir().join(format!("rustgis-locator-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = world();
+    let mut s = four_layer_world();
     let piaui = json!([-46.8, -11.6, -38.5, -2.2]);
     let maps = s.project.maps.len();
     let main = s.map().name.clone();
@@ -21391,20 +21431,20 @@ fn tool_result_reports_classified_attribute_loss() {
         for extra in [false, true] {
             let mut s = Session::new(Project::default());
             let mut ds = Dataset::new("Sites", GeometryType::Point, Vec::new());
-            ds.features = vec![Feature {
-                id: 1,
-                geometry: Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))),
-                attrs: if extra { vec![FieldValue::Int(7)] } else { Vec::new() },
-            }]
+            ds.features = vec![Feature::new(
+                1,
+                Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))),
+                if extra { vec![FieldValue::Int(7)] } else { Vec::new() },
+            )]
             .into();
             if batch {
                 let mut second = ds.clone();
                 second.name = "More sites".into();
-                second.features.push_row(Feature {
-                    id: 2,
-                    geometry: Some(Geometry::Point(rustgis_geom::Coord::new(2.0, 3.0))),
-                    attrs: if extra { vec![FieldValue::Int(8)] } else { Vec::new() },
-                });
+                second.features.push_row(Feature::new(
+                    2,
+                    Some(Geometry::Point(rustgis_geom::Coord::new(2.0, 3.0))),
+                    if extra { vec![FieldValue::Int(8)] } else { Vec::new() },
+                ));
                 s.map_mut().add_dataset(second);
             }
             s.map_mut().add_dataset(ds);
@@ -31768,7 +31808,7 @@ fn streamed_layer_outside_its_zoom_range_reads_nothing() {
         for j in 0..200u32 {
             let c = rustgis_geom::Coord::new(-179.0 + 1.79 * f64::from(i), -80.0 + 0.8 * f64::from(j));
             let n = u64::from(i * 200 + j);
-            ds.features.push_row(Feature { id: n + 1, geometry: Some(Geometry::Point(c)), attrs: vec![Value::Int(n as i64)] });
+            ds.features.push_row(Feature::new(n + 1, Some(Geometry::Point(c)), vec![Value::Int(n as i64)]));
         }
     }
     let (base, sent) = serve_ranges(rustgis_data::source::fgb::write(&ds).unwrap());
@@ -31803,7 +31843,7 @@ fn load_all_features_waits_for_a_source_still_opening() {
     let mut ds = Dataset::new("pts", GeometryType::Point, vec![]);
     for i in 0..100u32 {
         let c = rustgis_geom::Coord::new(f64::from(i) * 0.1, 1.0);
-        ds.features.push_row(Feature { id: u64::from(i) + 1, geometry: Some(Geometry::Point(c)), attrs: vec![] });
+        ds.features.push_row(Feature::new(u64::from(i) + 1, Some(Geometry::Point(c)), vec![]));
     }
     let fgb = rustgis_data::source::fgb::write(&ds).unwrap();
     let (base, _) = serve_ranges(fgb.clone());
@@ -31838,7 +31878,7 @@ fn flatgeobuf_and_geoparquet_by_address_are_read_in_place() {
         for j in 0..200u32 {
             let c = rustgis_geom::Coord::new(-179.0 + 1.79 * f64::from(i), -80.0 + 0.8 * f64::from(j));
             let n = u64::from(i * 200 + j);
-            ds.features.push_row(Feature { id: n + 1, geometry: Some(Geometry::Point(c)), attrs: vec![Value::Int(n as i64)] });
+            ds.features.push_row(Feature::new(n + 1, Some(Geometry::Point(c)), vec![Value::Int(n as i64)]));
         }
     }
     let fgb = rustgis_data::source::fgb::write(&ds).unwrap();
@@ -32692,7 +32732,7 @@ fn overture_files_are_added_all_or_none() {
     let mut ds = Dataset::new("b", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
     for i in 0..50u32 {
         let c = rustgis_geom::Coord::new(7.0 + 0.01 * f64::from(i), 46.0);
-        ds.features.push_row(Feature { id: u64::from(i) + 1, geometry: Some(Geometry::Point(c)), attrs: vec![Value::Int(i64::from(i))] });
+        ds.features.push_row(Feature::new(u64::from(i) + 1, Some(Geometry::Point(c)), vec![Value::Int(i64::from(i))]));
     }
     let (good, _) = serve_ranges(rustgis_data::source::fgb::write(&ds).unwrap());
     let (bad, _) = serve_ranges(b"not a flatgeobuf at all".to_vec());
@@ -32730,7 +32770,7 @@ fn a_plugin_command_adding_overture_files_runs_again_when_they_are_added() {
     let mut ds = Dataset::new("b", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
     for i in 0..5u32 {
         let c = rustgis_geom::Coord::new(7.0 + 0.01 * f64::from(i), 46.0);
-        ds.features.push_row(Feature { id: u64::from(i) + 1, geometry: Some(Geometry::Point(c)), attrs: vec![Value::Int(i64::from(i))] });
+        ds.features.push_row(Feature::new(u64::from(i) + 1, Some(Geometry::Point(c)), vec![Value::Int(i64::from(i))]));
     }
     let bytes = rustgis_data::source::parquet::write(&ds).unwrap();
     let mut s = world();
@@ -32783,7 +32823,7 @@ fn a_failed_pending_overture_add_says_which_files_stay_in(bad_first: bool) {
     let mut ds = Dataset::new("b", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
     for i in 0..5u32 {
         let c = rustgis_geom::Coord::new(7.0 + 0.01 * f64::from(i), 46.0);
-        ds.features.push_row(Feature { id: u64::from(i) + 1, geometry: Some(Geometry::Point(c)), attrs: vec![Value::Int(i64::from(i))] });
+        ds.features.push_row(Feature::new(u64::from(i) + 1, Some(Geometry::Point(c)), vec![Value::Int(i64::from(i))]));
     }
     let good = rustgis_data::source::parquet::write(&ds).unwrap();
     fn bad_bytes() -> Vec<u8> {
@@ -32824,7 +32864,7 @@ fn a_failed_multi_file_add_leaves_the_map_as_it_was() {
     let mut ds = Dataset::new("b", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
     for i in 0..20u32 {
         let c = rustgis_geom::Coord::new(7.0 + 0.01 * f64::from(i), 46.0);
-        ds.features.push_row(Feature { id: u64::from(i) + 1, geometry: Some(Geometry::Point(c)), attrs: vec![Value::Int(i64::from(i))] });
+        ds.features.push_row(Feature::new(u64::from(i) + 1, Some(Geometry::Point(c)), vec![Value::Int(i64::from(i))]));
     }
     let (good, _) = serve_ranges(rustgis_data::source::fgb::write(&ds).unwrap());
     let (bad, _) = serve_ranges(b"not a flatgeobuf at all".to_vec());
@@ -35777,7 +35817,7 @@ const POINT: &str =
 /// Layer's Overlay) over the map's layers, and a later layer over it. A basemap stays under them.
 #[test]
 fn new_layers_go_on_top_whatever_their_kind() {
-    let mut s = world();
+    let mut s = four_layer_world();
     assert_eq!(stack_names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
     s.run("layer.addDataText", &json!({"fileName": "p.geojson", "text": SQUARE, "name": "Square"})).unwrap();
     assert_eq!(stack_names(&s)[0], "Square", "a polygon layer over the points");
@@ -35798,7 +35838,7 @@ fn new_layers_go_on_top_whatever_their_kind() {
 /// place when the layer under it moves or goes.
 #[test]
 fn tile_layers_move_among_the_map_layers() {
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("map.addTiles", &json!({"url": "https://wms.example.org/{z}/{x}/{y}.png", "name": "Depths", "overlay": true})).unwrap();
     let mv = |s: &mut Session, to: Value| s.run("map.setTiles", &json!({"name": "Depths", "move": to})).map(|_| stack_names(s));
     assert!(mv(&mut s, json!("up")).is_err(), "already on top");
@@ -35840,7 +35880,7 @@ fn tile_layers_move_among_the_map_layers() {
 /// on top) whatever moves them.
 #[test]
 fn tile_layers_keep_their_place_when_groups_change() {
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("map.addTiles", &json!({"url": "https://base.example.org/{z}/{x}/{y}.png", "name": "Streets"})).unwrap();
     s.run("map.addTiles", &json!({"url": "https://wms.example.org/{z}/{x}/{y}.png", "name": "Depths", "overlay": true})).unwrap();
     s.run("group.add", &json!({"name": "Water", "layers": ["Rivers", "Lakes"]})).unwrap();
@@ -35866,7 +35906,7 @@ fn tile_layers_keep_their_place_when_groups_change() {
 /// them in their places: only a move hands them to the layer below.
 #[test]
 fn tile_layers_stay_over_a_layer_or_group_that_stays() {
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("map.addTiles", &json!({"url": "https://wms.example.org/{z}/{x}/{y}.png", "name": "Depths", "overlay": true})).unwrap();
     s.run("map.setTiles", &json!({"name": "Depths", "to": 2})).unwrap();
     let before = stack_names(&s);
@@ -35889,7 +35929,7 @@ fn tile_layers_stay_over_a_layer_or_group_that_stays() {
 /// a move leaves the layers where they were.
 #[test]
 fn tile_layers_without_ids_keep_their_places_when_nothing_moves() {
-    let mut s = world();
+    let mut s = four_layer_world();
     for name in ["Upper", "Lower"] {
         s.run("map.addTiles", &json!({"url": format!("https://{name}.example.org/{{z}}/{{x}}/{{y}}.png"), "name": name, "overlay": true}))
             .unwrap();
@@ -35931,7 +35971,7 @@ fn tile_layers_are_listed_in_drawing_order_after_a_move_in_place() {
 /// before (as a change to the groups can leave it).
 #[test]
 fn tile_layers_keep_their_drawing_order_when_their_places_merge_in_place() {
-    let mut s = world();
+    let mut s = four_layer_world();
     for (i, (name, to)) in [("Over Rivers", 1), ("Over Lakes", 3)].into_iter().enumerate() {
         let url = format!("https://tiles{i}.example.org/{{z}}/{{x}}/{{y}}.png");
         s.run("map.addTiles", &json!({"url": url, "name": name, "overlay": true})).unwrap();
@@ -35949,7 +35989,7 @@ fn tile_layers_keep_their_drawing_order_when_their_places_merge_in_place() {
 /// one of them hands the tile layer over it on, as any move does.
 #[test]
 fn a_move_among_layers_sharing_an_id_still_hands_tile_layers_on() {
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("map.addTiles", &json!({"url": "https://wms.example.org/{z}/{x}/{y}.png", "name": "Depths", "overlay": true})).unwrap();
     s.run("map.setTiles", &json!({"name": "Depths", "to": 0})).unwrap();
     assert_eq!(stack_names(&s), ["~Depths", "Cities", "Rivers", "Lakes", "Countries"]);
@@ -35966,7 +36006,7 @@ fn a_move_among_layers_sharing_an_id_still_hands_tile_layers_on() {
 /// that was the top before the move.
 #[test]
 fn a_tile_layer_over_a_group_stays_when_its_bottom_layer_leaves_in_place() {
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("group.add", &json!({"name": "Water", "layers": ["Rivers", "Lakes"]})).unwrap();
     s.run("map.addTiles", &json!({"url": "https://wms.example.org/{z}/{x}/{y}.png", "name": "Depths", "overlay": true})).unwrap();
     s.run("map.setTiles", &json!({"name": "Depths", "to": 1})).unwrap();
@@ -35991,7 +36031,7 @@ fn a_tile_layer_added_as_data_goes_on_top() {
 /// is saved and read back.
 #[test]
 fn a_saved_projects_tile_layers_keep_their_place() {
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("map.addTiles", &json!({"url": "https://wms.example.org/{z}/{x}/{y}.png", "name": "Depths", "overlay": true})).unwrap();
     s.run("map.setTiles", &json!({"name": "Depths", "to": 2})).unwrap();
     let placed = stack_names(&s);
@@ -36019,7 +36059,7 @@ fn group_named(s: &Session, name: &str) -> u32 {
 #[test]
 fn nested_groups_apply_down_the_chain_and_move_whole() {
     use rustgis_map::Outline;
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("group.add", &json!({"name": "Base", "layers": ["Rivers", "Lakes", "Countries"]})).unwrap();
     s.run("group.add", &json!({"name": "Water", "parent": "Base", "layers": ["Rivers", "Lakes"]})).unwrap();
     let (base, water) = (group_named(&s, "Base"), group_named(&s, "Water"));
@@ -36073,7 +36113,7 @@ fn nested_groups_apply_down_the_chain_and_move_whole() {
 
 #[test]
 fn outline_commands_indent_and_outdent_one_level_in_one_step() {
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("group.add", &json!({"name": "G", "layers": ["Rivers"]})).unwrap();
     let g = group_named(&s, "G");
     let group_of = |s: &Session, n: &str| s.map().group_of(s.map().layer_by_name(n).unwrap().id).map(|g| g.id);
@@ -39531,7 +39571,7 @@ fn gp_zonal_stats_end_to_end_and_undo() {
 
 #[test]
 fn layer_commands_act_on_the_whole_layer_selection() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
     // Hidden and shown layers swap to one state: the opposite of the active layer's (the last
@@ -50164,7 +50204,7 @@ fn parquet_without_geometry_is_added_as_a_standalone_table() {
             Cell::Date(rustgis_data::Date::from_days(20_727 + i).unwrap()),
             Cell::DateTime(rustgis_data::DateTime::local(1_790_856_000_000_000 + i).unwrap()),
         ];
-        ds.features.push_row(Feature { id: i as u64 + 1, geometry: None, attrs });
+        ds.features.push_row(Feature::new(i as u64 + 1, None, attrs));
     }
     let dir = std::env::temp_dir().join(format!("rustgis-parquet-table-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -50195,11 +50235,7 @@ fn parquet_without_geometry_is_added_as_a_standalone_table() {
     assert!(app.read_ahead.is_none() && app.map().layers.is_empty(), "{r}");
 
     let mut points = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
-    points.features.push_row(Feature {
-        id: 1,
-        geometry: Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))),
-        attrs: vec![Cell::Int(7)],
-    });
+    points.features.push_row(Feature::new(1, Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), vec![Cell::Int(7)]));
     let geo = dir.join("pts.parquet");
     std::fs::write(&geo, rustgis_data::source::parquet::write(&points).unwrap()).unwrap();
     let r = s.run("layer.addData", &json!({"path": geo})).unwrap();
@@ -50218,7 +50254,7 @@ fn a_parquet_table_reads_only_the_fields_named() {
     let mut ds = Dataset::new("srag", GeometryType::None, fields);
     for i in 0..3i64 {
         let attrs = vec![Cell::Int(3_106_200 + i), Cell::Float(0.5 * i as f64), Cell::Text(format!("m{i}"))];
-        ds.features.push_row(Feature { id: i as u64 + 1, geometry: None, attrs });
+        ds.features.push_row(Feature::new(i as u64 + 1, None, attrs));
     }
     let dir = std::env::temp_dir().join(format!("rustgis-parquet-fields-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -50248,11 +50284,7 @@ fn a_parquet_table_reads_only_the_fields_named() {
     assert!(e.contains("\"fields\" is a list of column names"), "{e}");
     // A GeoParquet layer and a CSV file aren't read by column.
     let mut points = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
-    points.features.push_row(Feature {
-        id: 1,
-        geometry: Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))),
-        attrs: vec![Cell::Int(7)],
-    });
+    points.features.push_row(Feature::new(1, Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), vec![Cell::Int(7)]));
     let geo = dir.join("pts.parquet");
     std::fs::write(&geo, rustgis_data::source::parquet::write(&points).unwrap()).unwrap();
     let csv = dir.join("t.csv");
@@ -50320,7 +50352,7 @@ fn fields_is_refused_where_it_isnt_read_and_null_is_left_out() {
         rustgis_data::GeometryType::None,
         vec![rustgis_data::Field::new("n", rustgis_data::FieldType::Integer)],
     );
-    ds.features.push_row(rustgis_data::Feature { id: 1, geometry: None, attrs: vec![rustgis_data::Value::Int(7)] });
+    ds.features.push_row(rustgis_data::Feature::new(1, None, vec![rustgis_data::Value::Int(7)]));
     let table = dir.join("t.parquet");
     std::fs::write(&table, rustgis_data::source::parquet::write(&ds).unwrap()).unwrap();
     s.run("layer.addData", &json!({"path": table, "fields": null})).unwrap();
@@ -50355,7 +50387,7 @@ fn a_parquet_table_by_address_fetches_only_the_columns_named() {
                 char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(seed >> 58) as usize])
             })
             .collect();
-        ds.features.push_row(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(big)] });
+        ds.features.push_row(Feature::new(i, None, vec![Cell::Int(i as i64), Cell::Text(big)]));
     }
     let file = rustgis_data::source::parquet::write(&ds).unwrap();
     let size = file.len();
@@ -50380,11 +50412,7 @@ fn fields_on_a_remote_geoparquet_is_refused_and_text_says_it_ignores_it() {
     use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as Cell};
     let mut points =
         Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer), Field::new("m", FieldType::Integer)]);
-    points.features.push_row(Feature {
-        id: 1,
-        geometry: Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))),
-        attrs: vec![Cell::Int(7), Cell::Int(8)],
-    });
+    points.features.push_row(Feature::new(1, Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), vec![Cell::Int(7), Cell::Int(8)]));
     let (base, _) = serve_ranges(rustgis_data::source::parquet::write(&points).unwrap());
     let mut s = Session::new(Project::default());
     let e = s.run("layer.addUrl", &json!({"url": format!("{base}/pts.parquet"), "fields": ["n"]})).unwrap_err();
@@ -50402,11 +50430,7 @@ fn fields_on_a_remote_geoparquet_is_refused_and_text_says_it_ignores_it() {
 fn a_linked_geoparquet_that_lost_its_geometry_is_not_reopened() {
     use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as Cell};
     let mut points = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
-    points.features.push_row(Feature {
-        id: 1,
-        geometry: Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))),
-        attrs: vec![Cell::Int(7)],
-    });
+    points.features.push_row(Feature::new(1, Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), vec![Cell::Int(7)]));
     let dir = std::env::temp_dir().join(format!("rustgis-parquet-lost-geometry-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("pts.parquet");
@@ -50415,7 +50439,7 @@ fn a_linked_geoparquet_that_lost_its_geometry_is_not_reopened() {
     s.run("layer.addData", &json!({"path": path, "stream": true})).unwrap();
     let mut saved = s.map().layers.iter().find(|l| l.is_streamed()).expect("a linked layer").source.clone().unwrap();
     let mut table = Dataset::new("pts", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
-    table.features.push_row(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7)] });
+    table.features.push_row(Feature::new(1, None, vec![Cell::Int(7)]));
     std::fs::write(&path, rustgis_data::source::parquet::write(&table).unwrap()).unwrap();
     let e = saved.open().unwrap_err();
     assert!(e.contains("no geometry column any more") && e.contains("Add Data"), "{e}");
