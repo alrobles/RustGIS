@@ -9999,7 +9999,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
             said,
             [
                 format!("2 legends (\"{shortened}\" ({a}) [1 row of \"Countries\"], \"\" ({b}) [1 row of \"Countries\"]): {shrunk}"),
-                format!("Legend \"Key C\" ({c}) [7 rows: 1 of \"Lakes\", 6 of \"Countries\"]: {one}")
+                format!("Legend \"Key C\" ({c}) [7 rows: 1 of \"Disputed areas\", 6 of \"Countries\"]: {one}")
             ],
             "{ext}"
         );
@@ -10013,7 +10013,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         assert_eq!(
             said,
             [format!(
-                "3 legends (\"{shortened}\" ({a}) [7 rows: 1 of \"Lakes\", 6 of \"Countries\"], \"\" ({b}) [7 rows: 1 of \"Lakes\", 6 of \"Countries\"], \"Key C\" ({c}) [7 rows: 1 of \"Lakes\", 6 of \"Countries\"]): {manual}"
+                "3 legends (\"{shortened}\" ({a}) [7 rows: 1 of \"Disputed areas\", 6 of \"Countries\"], \"\" ({b}) [7 rows: 1 of \"Disputed areas\", 6 of \"Countries\"], \"Key C\" ({c}) [7 rows: 1 of \"Disputed areas\", 6 of \"Countries\"]): {manual}"
             )],
             "{ext}"
         );
