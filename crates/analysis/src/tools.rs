@@ -3524,8 +3524,8 @@ impl MaskCache {
     }
 
     /// The union of the masks `near` names, from the cache, or made and kept there.
-    fn union_of(&mut self, near: &[usize], masks: &[(MultiPolygon<f64>, Extent)]) -> Cow<'_, MultiPolygon<f64>> {
-        let make = || union_all(near.iter().filter_map(|i| masks.get(*i)).flat_map(|(m, _)| m.0.iter()));
+    fn union_of(&mut self, near: &[usize], masks: &[&MultiPolygon<f64>]) -> Cow<'_, MultiPolygon<f64>> {
+        let make = || union_all(near.iter().filter_map(|i| masks.get(*i)).flat_map(|m| m.0.iter()));
         if self.big.as_ref().is_some_and(|(ids, _)| ids.as_slice() == near) {
             return match &self.big {
                 Some((_, mask)) => Cow::Borrowed(mask),
@@ -3732,6 +3732,8 @@ fn clip_on_with_budget(
     // one mask (at most all of them). Its size is taken as theirs together, which it doesn't
     // exceed by much (an overlay adds a vertex where edges cross, and takes away the overlaps).
     let mask_bytes: Vec<usize> = masks.iter().map(|(m, _)| kept_union_bytes(&[], m)).collect();
+    // The masks as the union cache names them.
+    let mask_polys: Vec<&MultiPolygon<f64>> = masks.iter().map(|(m, _)| m).collect();
     let union_bytes = |near: &[usize]| match near {
         [] | [_] => 0,
         _ => near.iter().filter_map(|&i| mask_bytes.get(i)).fold(0usize, |a, &b| a.saturating_add(b)),
@@ -3900,7 +3902,7 @@ fn clip_on_with_budget(
                         cache.big = None;
                         masks.get(*i).and_then(|(m, _)| clip_part(&shape, g, m))
                     } else {
-                        clip_part(&shape, g, &cache.union_of(&crossing, &masks))
+                        clip_part(&shape, g, &cache.union_of(&crossing, &mask_polys))
                     })
                 },
             )?;
@@ -11154,6 +11156,61 @@ struct TabulateCell {
     sums: Vec<f64>,
 }
 
+/// One class feature's Tabulate Intersection work, made on a worker thread and merged in row
+/// order afterwards: the parts it cut in each zone it met, and what it adds to the run's
+/// counts. Merged in order, the parts and sums land exactly as one thread's would.
+struct TabulateFeature {
+    /// The feature's class group, for the cells' keys.
+    class: usize,
+    /// (zone index, the part of the feature in it, per sum field the value times the part's
+    /// share — `None` where the feature has no value), in the order the zones near it came.
+    hits: Vec<(usize, Geometry, Vec<Option<f64>>)>,
+    /// Counted only when the feature met a zone (`hits` not empty): its antimeridian and polar
+    /// flags, and per sum field whether its value is missing.
+    unsplit: bool,
+    polar: bool,
+    missing: Vec<bool>,
+    /// The feature is measured only roughly, and (with sum fields) part of its value lies
+    /// outside every zone.
+    unresolved: bool,
+    outside: bool,
+}
+
+/// Peak per-feature overlay storage for [`tabulate_intersection_on`], estimated as
+/// [`overlay_scratch`] does for the overlay tools: the dissolved feature, a kept part per zone
+/// it meets (each up to its size), and the cuts and relate work against the masks it meets.
+/// Like that estimate this sizes coordinate storage, not a worst-case bound on edge crossings;
+/// the unions' cache has its own share of the scratch memory ([`MaskCache`]).
+fn tabulate_scratch(
+    classes: &Dataset,
+    items: &[(usize, usize)],
+    zone_list: &[TabulateZone],
+    zone_bytes: &[usize],
+    index: &ExtentIndex,
+    has_shape: &dyn Fn(&Geometry) -> bool,
+) -> Result<usize, String> {
+    crate::control::begin(items.len());
+    let candidates = index.references.max(zone_list.len()).saturating_mul(size_of::<usize>());
+    let mut largest = 0;
+    for &(_, row) in items {
+        crate::control::check()?;
+        if let Some(g) = classes.features.geometry(row).filter(|g| has_shape(g)) {
+            let ext = g.extent();
+            let mut hits = 0usize;
+            let mut masks = 0usize;
+            for zi in index.candidates(&ext) {
+                if zone_list.get(zi).is_some_and(|z| z.ext.intersects(&ext)) {
+                    hits += 1;
+                    masks = masks.saturating_add(zone_bytes.get(zi).copied().unwrap_or(0));
+                }
+            }
+            largest = largest.max(coord_bytes(g).saturating_mul(hits.saturating_add(4)).saturating_add(masks.saturating_mul(3)));
+        }
+        crate::control::advance(1);
+    }
+    Ok(largest.saturating_add(candidates))
+}
+
 /// Tabulate Intersection: a row for each zone and class that overlap, holding the zone fields, the
 /// class fields, `area_<unit>` (the ground area of the class in the zone, class features overlapping
 /// each other counted once), `percentage` (that area as a percentage of the zone's) and each sum
@@ -11179,6 +11236,14 @@ struct TabulateCell {
 /// without overlapping each other add up to its whole value, up to the overlay's rounding: a part
 /// that leaves nothing outside its zone wider than the overlay's grid is the whole ([`OverlayGrid`]).
 fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
+    tabulate_intersection_on(inp, p, None)
+}
+
+/// [`tabulate_intersection`] on `threads` threads (by the number of class features and their
+/// estimated scratch when `None`): each feature's cuts against the zones near it are made on its
+/// own (#1252), and the cells and counts they add are merged in row order, so the table comes
+/// out as one thread's, bit for bit.
+fn tabulate_intersection_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolResult, String> {
     let zones = input(inp, p, "zones")?;
     let classes = input(inp, p, "classes")?;
     for ds in [zones, classes] {
@@ -11275,33 +11340,41 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         .collect::<Result<_, crate::control::Cancelled>>()?;
     let class_groups = crate::stats::group_rows(classes, &class_rows, &class_keys);
     let index = ExtentIndex::with_checks(zone_list.iter().map(|z| z.ext), crate::control::check)?;
-    let mut cells: std::collections::BTreeMap<(usize, usize), TabulateCell> = std::collections::BTreeMap::new();
-    // For each sum field, the class features in some zone whose value isn't a number.
-    let mut missing = vec![0usize; sum_fields.len()];
-    // With sum fields, the class features whose shares come to less than their whole value.
-    let mut outside = 0usize;
-    // The class features meeting a zone, not wholly inside one, whose area the overlay's rounding
-    // can move by more than 1%: their parts are measured only roughly.
-    let mut unresolved = 0usize;
-    // The unions of the masks of the zones near a feature, for the outside check, by the zones'
-    // indices: neighbouring features near the same zones reuse them, as Clip reuses its masks.
-    const MAX_CACHED_UNIONS: usize = 8;
-    let mut near_unions: std::collections::VecDeque<(Vec<usize>, MultiPolygon<f64>)> = std::collections::VecDeque::new();
-    crate::control::begin(class_rows.len());
-    for (ci, group) in class_groups.iter().enumerate() {
-        for &r in &group.rows {
-            crate::control::check()?;
+    // One item per class feature, in the order the groups and their rows come: a worker makes
+    // each feature's cuts against the zones near it, and the merge below lands the cells and
+    // counts in the same order one thread's would.
+    let items: Vec<(usize, usize)> =
+        class_groups.iter().enumerate().flat_map(|(ci, group)| group.rows.iter().map(move |&r| (ci, r))).collect();
+    let zone_masks: Vec<&MultiPolygon<f64>> = zone_list.iter().map(|z| &z.mask).collect();
+    let zone_bytes: Vec<usize> = zone_list.iter().map(|z| kept_union_bytes(&[], &z.mask)).collect();
+    let threads =
+        geometry_threads(items.len(), threads, || tabulate_scratch(classes, &items, &zone_list, &zone_bytes, &index, &has_shape))?;
+    // The unions of the masks of the zones near a feature, for the outside check, kept per
+    // thread as Clip keeps its own: within half the scratch memory, split between the threads.
+    let cache_cap = crate::parallel::scratch_budget() / 2 / threads.max(1);
+    let worked = crate::parallel::try_map_on(
+        &items,
+        threads,
+        || MaskCache::new(cache_cap),
+        |cache, _, &(ci, r)| {
+            let mut feat = TabulateFeature {
+                class: ci,
+                hits: Vec::new(),
+                unsplit: false,
+                polar: false,
+                missing: Vec::new(),
+                unresolved: false,
+                outside: false,
+            };
             let Some(g) = classes.features.geometry(r).filter(|g| has_shape(g)) else {
-                crate::control::advance(1);
-                continue;
+                return Ok::<_, String>(feat);
             };
             let ext = g.extent();
             let near: Vec<usize> =
                 index.candidates(&ext).into_iter().filter(|&zi| zone_list.get(zi).is_some_and(|z| z.ext.intersects(&ext))).collect();
             if near.is_empty() {
-                outside += usize::from(!sum_fields.is_empty());
-                crate::control::advance(1);
-                continue;
+                feat.outside = !sum_fields.is_empty();
+                return Ok(feat);
             }
             // Overlapping parts of one feature are unioned once, so they count once.
             let whole = dissolved(g);
@@ -11363,24 +11436,20 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
                 } else {
                     cut_part = true;
                 }
-                let cell = cells.entry((zi, ci)).or_insert_with(|| TabulateCell { parts: Vec::new(), sums: vec![0.0; sum_fields.len()] });
-                if !sum_fields.is_empty() {
-                    // The part inside can come out a rounding error larger than the whole.
+                // The part inside can come out a rounding error larger than the whole; its share
+                // of each sum value is kept for the merge, which adds it in row order.
+                let sums = if sum_fields.is_empty() {
+                    Vec::new()
+                } else {
                     let share = if total > 0.0 { (piece_area / total).min(1.0) } else { 0.0 };
-                    for (sum, v) in cell.sums.iter_mut().zip(&values) {
-                        if let Some(v) = v {
-                            *sum += v * share;
-                        }
-                    }
-                }
-                cell.parts.push(piece);
+                    values.iter().map(|v| v.map(|v| v * share)).collect()
+                };
+                feat.hits.push((zi, piece, sums));
             }
             if inside {
-                classes_unsplit += usize::from(unsplit(g));
-                classes_polar += usize::from(polar(g));
-                for (m, v) in missing.iter_mut().zip(&values) {
-                    *m += usize::from(v.is_none());
-                }
+                feat.unsplit = unsplit(g);
+                feat.polar = polar(g);
+                feat.missing = values.iter().map(|v| v.is_none()).collect();
             }
             // With sum fields, a feature none of whose value is shared out, or with a part outside
             // every zone wider than the overlay's grid, isn't wholly shared out: what is left of it
@@ -11398,7 +11467,7 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
                 });
             // Rough when a zone got a part of it as cut, or lost one to rounding, even if another
             // zone holds it whole, or when it meets a zone but no part of it survived the cut.
-            unresolved += usize::from(!resolved && (cut_part || (meets && !inside)));
+            feat.unresolved = !resolved && (cut_part || (meets && !inside));
             if !sum_fields.is_empty() && !held {
                 // A feature meeting no zone lies wholly outside them; one whose parts didn't
                 // survive the cut is reported as roughly measured, above.
@@ -11407,24 +11476,44 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
                     let rest = if let [zi] = near.as_slice() {
                         zone_list.get(*zi).and_then(|z| part(&whole, &z.mask, false))
                     } else {
-                        if let Some(pos) = near_unions.iter().position(|(ids, _)| *ids == near) {
-                            if let Some(entry) = near_unions.remove(pos) {
-                                near_unions.push_back(entry);
-                            }
-                        } else {
-                            if near_unions.len() == MAX_CACHED_UNIONS {
-                                near_unions.pop_front();
-                            }
-                            let union = union_all(near.iter().filter_map(|&zi| zone_list.get(zi)).flat_map(|z| z.mask.0.iter()));
-                            near_unions.push_back((near.clone(), union));
-                        }
-                        near_unions.back().and_then(|(_, union)| part(&whole, union, false))
+                        part(&whole, &cache.union_of(&near, &zone_masks), false)
                     };
                     rest.is_some_and(|r| grid.wider(&r))
                 };
-                outside += usize::from(lies_outside);
+                feat.outside = lies_outside;
             }
-            crate::control::advance(1);
+            Ok(feat)
+        },
+    )?;
+    // The cells and counts the features add, in row order as one thread's loop made them: the
+    // sums' additions and the parts' order land the same, bit for bit.
+    let mut cells: std::collections::BTreeMap<(usize, usize), TabulateCell> = std::collections::BTreeMap::new();
+    // For each sum field, the class features in some zone whose value isn't a number.
+    let mut missing = vec![0usize; sum_fields.len()];
+    // With sum fields, the class features whose shares come to less than their whole value.
+    let mut outside = 0usize;
+    // The class features meeting a zone, not wholly inside one, whose area the overlay's rounding
+    // can move by more than 1%: their parts are measured only roughly.
+    let mut unresolved = 0usize;
+    for feat in worked {
+        if !feat.hits.is_empty() {
+            classes_unsplit += usize::from(feat.unsplit);
+            classes_polar += usize::from(feat.polar);
+            for (m, miss) in missing.iter_mut().zip(&feat.missing) {
+                *m += usize::from(*miss);
+            }
+        }
+        unresolved += usize::from(feat.unresolved);
+        outside += usize::from(feat.outside);
+        for (zi, piece, sums) in feat.hits {
+            let cell =
+                cells.entry((zi, feat.class)).or_insert_with(|| TabulateCell { parts: Vec::new(), sums: vec![0.0; sum_fields.len()] });
+            for (sum, d) in cell.sums.iter_mut().zip(&sums) {
+                if let Some(d) = d {
+                    *sum += *d;
+                }
+            }
+            cell.parts.push(piece);
         }
     }
     crate::control::finish();
@@ -26217,6 +26306,51 @@ mod tests {
         assert!(crate::param_applies("spatialJoin", "merge", &with("", "")));
         assert!(!crate::param_applies("spatialJoin", "merge", &with("", "Join one to many")));
         assert!(crate::param_applies("buffer", "units", &with("", "")));
+    }
+
+    /// Tabulate Intersection gives the same rows and counts, bit for bit, on several threads as
+    /// on one (#1252, #5514): a self join of overlapping zones, class fields and sum fields with
+    /// values sometimes missing, a class meeting no zone, zones left empty and a feature with no
+    /// polygon. The classes meet several zones each, so the outside check unions their masks.
+    #[test]
+    fn tabulate_intersection_on_several_threads_is_on_one() {
+        let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![Field::new("z", FieldType::Integer)]);
+        // A grid of overlapping squares: a feature near a corner meets several zones.
+        for i in 0..12i64 {
+            for j in 0..12i64 {
+                zones.push(Some(sq(i as f64 * 0.4, j as f64 * 0.4, 0.5)), vec![Value::Int(i * 12 + j)]);
+            }
+        }
+        let mut classes = Dataset::new(
+            "classes",
+            GeometryType::Polygon,
+            vec![Field::new("c", FieldType::Text), Field::new("v", FieldType::Double), Field::new("w", FieldType::Double)],
+        );
+        for i in 0..320i64 {
+            let (x, y) = ((i * 37 % 500) as f64 * 0.011, (i * 53 % 500) as f64 * 0.011);
+            let g = if i % 41 == 0 { None } else { Some(sq(x, y, 0.06)) };
+            let v = if i % 17 == 0 { Value::Null } else { Value::Float(i as f64) };
+            classes.push(g, vec![Value::Text(if i % 3 == 0 { "p".into() } else { "q".into() }), v, Value::Float(i as f64 * 0.5)]);
+        }
+        classes.push(Some(sq(40.0, 40.0, 1.0)), vec![Value::Text("far".into()), Value::Float(1.0), Value::Float(2.0)]);
+        let m = Map(HashMap::from([("zones".to_string(), zones.clone()), ("classes".to_string(), classes)]));
+        for (name, p) in [
+            ("self join", serde_json::json!({"zones": "zones", "classes": "zones", "includeEmptyZones": true})),
+            (
+                "fields and sums",
+                serde_json::json!({"zones": "zones", "classes": "classes", "zoneFields": ["z"], "classFields": ["c"], "sumFields": ["v", "w"], "includeEmptyZones": true}),
+            ),
+        ] {
+            let one = tabulate_intersection_on(&m, &p, Some(1)).unwrap();
+            let one_said = said(&one);
+            let one = layer(one);
+            assert!(one.features.len() > 100, "{name}: {} rows", one.features.len());
+            for threads in [2, 7] {
+                let many = tabulate_intersection_on(&m, &p, Some(threads)).unwrap();
+                assert_eq!(said(&many), one_said, "{name}, {threads} threads");
+                assert_eq!(layer(many).features, one.features, "{name}, {threads} threads");
+            }
+        }
     }
 
     /// A 30 m projected categorical grid: two zones, one missing cell, and a zone outside.
