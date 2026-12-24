@@ -865,6 +865,7 @@ impl Layer {
         let moved: usize = std::iter::once(&self.labels.default).chain(&self.labels.classes).map(|class| class.moved.len()).sum();
         self.labels.default.moved.clear();
         self.labels.classes.iter_mut().for_each(|class| class.moved.clear());
+        source.saved_count_checked = true;
         let reopened = source.reopen(&self.dataset.fields);
         if moved > 0 {
             source.saw_read_notes(&[format!("{moved} saved label move(s) reset: replacement data may reuse feature ids").into()]);
@@ -874,6 +875,7 @@ impl Layer {
             self.install(Vec::new());
             return Err(error);
         }
+        let fresh_count = source.info().and_then(|i| i.count);
         if let Some(info) = source.info() {
             let removed = Self::removed_fields_note(&self.dataset.fields, &info.fields);
             let fields = Self::replacement_fields(&self.dataset.fields, &info.fields);
@@ -890,6 +892,9 @@ impl Layer {
                 let turned = self.labels.priorities_now_text_note(&was, &self.dataset);
                 self.labels.unread_notes(&self.dataset).chain(turned).for_each(|note| source.saw_read_notes(&[note]));
             }
+        }
+        if let Some(count) = fresh_count {
+            source.saved_count = Some(count);
         }
         self.touch_replacement();
         self.install(Vec::new());

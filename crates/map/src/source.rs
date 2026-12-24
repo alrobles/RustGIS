@@ -392,6 +392,28 @@ pub struct SourceLayer {
     /// For a layer read live from a SQL Server table (desktop only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlserver: Option<SqlServerOrigin>,
+    /// Feature count when this linked source was last saved or opened (`None` for older projects,
+    /// embedded uploads, live databases, or sources that did not report a count). Used on reopen
+    /// and Reload Data to report when features have disappeared from a linked file (#5509).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_count: Option<u64>,
+    /// Whether `saved_count` has already been compared against an opening in this session.
+    /// Deserialized projects start `false` so the first successful open checks once; newly
+    /// constructed and reloaded sources start `true`.
+    #[serde(skip)]
+    pub(crate) saved_count_checked: bool,
+}
+
+/// Plain notice when a linked source now has fewer features than a previous count
+/// (`when`: e.g. `"when the project was saved"` or `"before reloading"`).
+/// Returns `None` when the count stayed the same, grew, or either count is unknown (#5509).
+pub fn fewer_features_note(now: Option<u64>, before: Option<u64>, when: &str) -> Option<rustgis_data::loss::Note> {
+    let (now, before) = (now?, before?);
+    if now >= before {
+        return None;
+    }
+    let noun = if now == 1 { "feature" } else { "features" };
+    Some(rustgis_data::loss::Note::plain(format!("{now} {noun}, {before} {when}")))
 }
 
 /// What measuring the extent of a definition query's features found ([`ShownMeasure::run`]).
@@ -1628,6 +1650,8 @@ impl SourceLayer {
             postgis: _,
             mysql: _,
             sqlserver: _,
+            saved_count: _,
+            saved_count_checked: _,
         } = self;
         shapefile_crs.is_some_and(pred) || lidar_crs.is_some_and(pred) || parquet_crs.is_some_and(pred)
     }
@@ -2095,6 +2119,8 @@ impl SourceLayer {
         if self.duckdb.is_none() && (lower.ends_with(".parquet") || lower.ends_with(".geoparquet")) {
             new.table = new.handle.as_deref().and_then(|h| h.geometry_column()).map(str::to_string);
         }
+        new.saved_count = new.info().and_then(|i| i.count);
+        new.saved_count_checked = true;
         Ok(new)
     }
 
@@ -2348,22 +2374,30 @@ impl SourceLayer {
 
     /// A source read from a file on disk.
     pub fn from_path(path: impl Into<String>, table: Option<String>, handle: Box<dyn FeatureSource>) -> Self {
-        SourceLayer { path: Some(path.into()), table, handle: Some(Arc::from(handle)), ..SourceLayer::default() }
+        let saved_count = handle.info().count;
+        SourceLayer {
+            path: Some(path.into()),
+            table,
+            handle: Some(Arc::from(handle)),
+            saved_count,
+            saved_count_checked: true,
+            ..SourceLayer::default()
+        }
     }
 
     /// A PostGIS table read live.
     pub fn from_postgis(origin: PostgisOrigin, handle: Box<dyn FeatureSource>) -> Self {
-        SourceLayer { postgis: Some(origin), handle: Some(Arc::from(handle)), ..SourceLayer::default() }
+        SourceLayer { postgis: Some(origin), handle: Some(Arc::from(handle)), saved_count_checked: true, ..SourceLayer::default() }
     }
 
     /// A MySQL or MariaDB table read live.
     pub fn from_mysql(origin: MysqlOrigin, handle: Box<dyn FeatureSource>) -> Self {
-        SourceLayer { mysql: Some(origin), handle: Some(Arc::from(handle)), ..SourceLayer::default() }
+        SourceLayer { mysql: Some(origin), handle: Some(Arc::from(handle)), saved_count_checked: true, ..SourceLayer::default() }
     }
 
     /// A SQL Server table read live.
     pub fn from_sqlserver(origin: SqlServerOrigin, handle: Box<dyn FeatureSource>) -> Self {
-        SourceLayer { sqlserver: Some(origin), handle: Some(Arc::from(handle)), ..SourceLayer::default() }
+        SourceLayer { sqlserver: Some(origin), handle: Some(Arc::from(handle)), saved_count_checked: true, ..SourceLayer::default() }
     }
 
     /// A source read from a file's bytes, kept in the project.
@@ -2373,8 +2407,31 @@ impl SourceLayer {
             embedded: Some(bytes),
             table,
             handle: Some(Arc::from(handle)),
+            saved_count_checked: true,
             ..SourceLayer::default()
         }
+    }
+
+    /// Whether the last open refused this source's header for a schema mismatch.
+    pub fn is_schema_refused(&self) -> bool {
+        self.schema_refused
+    }
+
+    /// Compares a newly opened linked source's count against `saved_count` once per deserialized
+    /// project, returning a plain notice when features disappeared and updating `saved_count`.
+    /// Skips embedded uploads and live databases.
+    fn take_saved_count_drop_note(&mut self, current: Option<u64>) -> Option<rustgis_data::loss::Note> {
+        if self.embedded.is_some() || self.is_database() {
+            self.saved_count_checked = true;
+            return None;
+        }
+        let note =
+            if !self.saved_count_checked { fewer_features_note(current, self.saved_count, "when the project was saved") } else { None };
+        self.saved_count_checked = true;
+        if current.is_some() {
+            self.saved_count = current;
+        }
+        note
     }
 
     /// Installs only a successfully opened provenance conversion, preserving this layer's
@@ -2387,6 +2444,9 @@ impl SourceLayer {
                 self.handle = new.handle;
                 self.conversion_info = new.conversion_info;
                 self.conversion_notes_unsaid = self.conversion_info.as_ref().map(|info| info.notes.clone()).unwrap_or_default();
+                if let Some(note) = self.take_saved_count_drop_note(self.info().and_then(|i| i.count)) {
+                    self.conversion_notes_unsaid.push(note);
+                }
                 self.conversion_notes_said = None;
                 self.opening_notes.clear();
                 self.opening_notes_said = None;
@@ -2776,6 +2836,9 @@ impl SourceLayer {
                 self.opening_notes.clear();
                 self.opening_notes_said = None;
                 self.saw_read_notes(&notes);
+                if let Some(note) = self.take_saved_count_drop_note(self.info().and_then(|i| i.count)) {
+                    self.saw_read_notes(&[note]);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -3063,8 +3126,12 @@ impl SourceLayer {
         });
         match r {
             Ok(s) => {
-                let notes = s.info().notes.clone();
+                let mut notes = s.info().notes.clone();
+                let count = s.info().count;
                 self.handle = Some(s);
+                if let Some(note) = self.take_saved_count_drop_note(count) {
+                    notes.push(note);
+                }
                 self.window = None;
                 self.clear_error();
                 if let Some(said) = notes_said {
@@ -3440,6 +3507,8 @@ impl SourceLayer {
             postgis,
             mysql,
             sqlserver,
+            saved_count: _,
+            saved_count_checked: _,
         } = self;
         let embedded_same = match (embedded, &other.embedded) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -4105,6 +4174,8 @@ impl SourceLayer {
             postgis,
             mysql,
             sqlserver,
+            saved_count: _,
+            saved_count_checked: _,
         } = self;
         use crate::{LayerRole as R, paths};
         let mut out = Vec::new();
