@@ -3289,10 +3289,11 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
     let name = out_name(p, format!("{}_{}", src.layer_name, ps(p, "function").unwrap_or("")))?;
     let defaults = s.raster_defaults.clone();
     let mut p = p.clone();
-    // Read here, on the command's thread, where an unreadable value is said (#1600); only a remap
-    // or threshold reads it.
-    if matches!(ps(&p, "function"), Some("remap" | "threshold")) {
-        super::settle_bool(&mut p, "keep");
+    // Read here, on the command's thread, where an unreadable value is said (#1600).
+    match ps(&p, "function") {
+        Some("remap" | "threshold") => super::settle_bool(&mut p, "keep"),
+        Some("slope" | "aspect" | "hillshade") => super::settle_bool(&mut p, "computeEdges"),
+        _ => {}
     }
     // A file too large to read whole at its full size: a block at a time, with the cells around
     // each that a function over a cell's neighbours reads (#2865). Multi-raster bandMath reads
@@ -3796,8 +3797,12 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         return Err("give 1 to 20 steps".into());
     }
     // Read here, on the command's thread, where an unreadable value is said (#1600).
-    for st in steps.iter_mut().filter(|st| matches!(ps(st, "function"), Some("remap" | "threshold"))) {
-        super::settle_bool(st, "keep");
+    for st in &mut steps {
+        match ps(st, "function") {
+            Some("remap" | "threshold") => super::settle_bool(st, "keep"),
+            Some("slope" | "aspect" | "hillshade") => super::settle_bool(st, "computeEdges"),
+            _ => {}
+        }
     }
     let legacy_chain = is_legacy_chain(&steps);
     let func = |st: &Value| st.get("function").and_then(Value::as_str).unwrap_or("?").to_string();

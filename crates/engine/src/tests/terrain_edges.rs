@@ -47,9 +47,11 @@ fn slope_leaves_cells_beside_nodata_and_the_edge_empty_when_asked() {
     let (computed, notes) =
         run_pixels_and_notes(dem(), "raster.function", json!({"layer": "dem", "function": "slope", "name": "out"}), "out");
     assert!(notes.iter().any(|(t, _)| t.contains("clamped boundary") && t.contains("centre height")), "{notes:?}");
-    // The sampled cells are computed, not the empty sentinel (also finite).
+    // The sampled cells are computed, not NaN/infinite or the empty sentinel (also finite).
     assert!(
-        computed[0] != rustgis_analysis::rasterops::NODATA
+        computed[0].is_finite()
+            && computed[16].is_finite()
+            && computed[0] != rustgis_analysis::rasterops::NODATA
             && computed[16] != rustgis_analysis::rasterops::NODATA
             && computed[24] == rustgis_analysis::rasterops::NODATA,
         "{computed:?}"
@@ -105,4 +107,68 @@ fn a_chain_step_leaves_edge_cells_empty_too() {
     );
     assert!(edge_cells_empty(&empty, rustgis_analysis::rasterops::NODATA), "{empty:?}");
     assert!(!notes.iter().any(|(t, _)| t.contains("clamped boundary") || t.contains("centre height")), "{notes:?}");
+}
+
+#[test]
+fn unreadable_compute_edges_is_noticed_on_function_and_chain() {
+    let empty_value = rustgis_analysis::rasterops::NODATA;
+    // Unrecognized text is read as false and noticed, matching other boolean parameters (#1600).
+    let (pixels, notes) = run_pixels_and_notes(
+        dem(),
+        "raster.function",
+        json!({"layer": "dem", "function": "slope", "computeEdges": "maybe", "name": "out"}),
+        "out",
+    );
+    assert!(notes.iter().any(|(t, _)| t.contains("computeEdges = \"maybe\" (read as false)")), "{notes:?}");
+    assert!(edge_cells_empty(&pixels, empty_value), "{pixels:?}");
+
+    // Non-boolean numbers are ignored (keeping the default true) and noticed.
+    let (pixels, notes) = run_pixels_and_notes(
+        dem(),
+        "raster.function",
+        json!({"layer": "dem", "function": "slope", "computeEdges": 2, "name": "out"}),
+        "out",
+    );
+    assert!(notes.iter().any(|(t, _)| t.contains("computeEdges = 2 (ignored)")), "{notes:?}");
+    assert!(pixels[0].is_finite() && pixels[0] != empty_value && pixels[16].is_finite() && pixels[16] != empty_value);
+
+    // Same through raster.functionChain.
+    let (pixels, notes) = run_pixels_and_notes(
+        dem(),
+        "raster.functionChain",
+        json!({"layer": "dem", "steps": [{"function": "slope", "computeEdges": "maybe"}], "name": "out"}),
+        "out",
+    );
+    assert!(notes.iter().any(|(t, _)| t.contains("computeEdges = \"maybe\" (read as false)")), "{notes:?}");
+    assert!(edge_cells_empty(&pixels, empty_value), "{pixels:?}");
+}
+
+/// Starting a terrain function or chain on a background thread settles `computeEdges` on the
+/// command thread so unreadable values are still noticed (#1600), while non-terrain functions
+/// say nothing about it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn background_terrain_function_says_unread_compute_edges() {
+    use crate::cmd::workflows::raster_start;
+
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("dem", rustgis_map::raster::RasterLayer::from_path(dem(), "dem.tif"));
+    let said = |s: &Session| s.notices.iter().filter(|n| n.text.contains("computeEdges = \"auto\" (read as false)")).count();
+
+    s.run("raster.function", &json!({"layer": "dem", "function": "remap", "ranges": [[0, 100, 1]], "computeEdges": "auto"})).unwrap();
+    assert_eq!(said(&s), 0, "remap does not read computeEdges");
+
+    let p = json!({"layer": "dem", "function": "slope", "computeEdges": "auto"});
+    raster_start(&mut s, "raster.function", &p).unwrap();
+    assert_eq!(said(&s), 1, "{:?}", s.notices.last());
+
+    let chain = json!({
+        "layer": "dem",
+        "steps": [
+            {"function": "remap", "ranges": [[0, 100, 1]], "computeEdges": "auto"},
+            {"function": "hillshade", "computeEdges": "auto"}
+        ]
+    });
+    raster_start(&mut s, "raster.functionChain", &chain).unwrap();
+    assert_eq!(said(&s), 2, "{:?}", s.notices.last());
 }
