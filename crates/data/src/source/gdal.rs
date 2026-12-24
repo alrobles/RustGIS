@@ -594,7 +594,7 @@ fn conversion_key(full: &Path, layer: &str, family: Option<Family>, crs: Option<
     format!("{}\n{layer}\n{:?}\n{:?}\n{nlt}\n{len}\n{modified}\nown system\nlists as json", full.display(), family.map(Family::label), crs)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "internal helper mirrors ogr2ogr invocation inputs for unit testing")]
 fn convert_command(
     ogr2ogr: PathBuf,
     drivers: &[&str],
