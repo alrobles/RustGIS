@@ -22,13 +22,14 @@ fn rasters(first: &str, first_classes: usize, second: &str, second_classes: usiz
     map
 }
 
-/// What `legend_missing` fitted `map`'s legend in a box `h` points tall at 1:1, untitled.
-fn fitted(map: &Map, h: f32) -> legend::Fitted {
+/// What `legend_missing` fitted `map`'s legend in a box `h` points tall at 1:1, untitled, with
+/// `opts`' labels and the rest.
+fn fitted(map: &Map, opts: LegendOptions, h: f32) -> legend::Fitted {
     let mut pm = Pixmap::new(400, 400).unwrap();
     let mut fitted = None;
     crate::canvas::with_canvas(&mut pm, |c| {
         let r = Rect::from_xywh(0.0, 0.0, 400.0, h).unwrap();
-        fitted = legend::legend_missing(c, r, map, (("", ""), 1, LegendFit::Manual), None, opts(true), INK, 1.0).1;
+        fitted = legend::legend_missing(c, r, map, (("", ""), 1, LegendFit::Manual), None, opts, INK, 1.0).1;
     });
     fitted.expect("a legend is fitted")
 }
@@ -68,7 +69,7 @@ fn a_too_tall_legend_counts_the_rows_it_left_out_by_layer() {
     for h_rows in [total / 2, 9] {
         // Room for `h_rows` of its rows.
         let h = h_rows as f32 * LEGEND_ROW;
-        let f = fitted(&map, h);
+        let f = fitted(&map, opts, h);
         assert!(f.too_tall, "{f:?}");
         let stop = column_stop(&map, &opts, h);
         assert!(stop > 0 && stop < total, "{stop} of {total}");
