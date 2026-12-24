@@ -8248,43 +8248,32 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     // Members whose expanded size passes the member, archive or per-file limit, reported with
     // `LossCode::DroppedOverLimit` while the other members still open (#5515).
     let mut over_limit: Vec<String> = Vec::new();
+    // In-limit members of groups skipped for another oversized member, CRC-checked once at least
+    // one layer opens so damaged core or sidecar members still refuse the archive without
+    // inflating forged central-directory sizes on an archive with no readable layers (#5515).
+    let mut deferred_checks: Vec<crate::zip::Entry> = Vec::new();
     // When any member of a group exceeds its limit, skip the whole group without consuming budget
-    // for the oversized member(s), record every over-limit reason, and still CRC-check each
-    // in-limit member: all of them (including core members) when the remaining parts fit together
-    // in the archive allowance, or only the metadata sidecars (`check_on_skip`) when the core
-    // members themselves exceed the aggregate budget (#5515).
-    let skip_over_limit_group = |parts: &[Option<&crate::zip::Entry>],
-                                 check_on_skip: &[Option<&crate::zip::Entry>],
-                                 over_limit: &mut Vec<String>|
-     -> Result<bool> {
-        let mut room = inflated.get();
-        let mut any_over = false;
-        for part in parts.iter().flatten() {
-            if let Some(why) = crate::zip::over_limit(part, room) {
-                over_limit.push(why);
-                any_over = true;
-            } else {
-                room -= usize::try_from(part.size).unwrap_or(usize::MAX);
+    // for the oversized member(s), record every over-limit reason, and defer CRC checks for each
+    // in-limit member until we know whether another layer opened (#5515).
+    let skip_over_limit_group =
+        |parts: &[Option<&crate::zip::Entry>], over_limit: &mut Vec<String>, deferred_checks: &mut Vec<crate::zip::Entry>| -> bool {
+            let mut room = inflated.get();
+            let mut any_over = false;
+            let mut fits: Vec<crate::zip::Entry> = Vec::new();
+            for part in parts.iter().flatten() {
+                if let Some(why) = crate::zip::over_limit(part, room) {
+                    over_limit.push(why);
+                    any_over = true;
+                } else {
+                    room -= usize::try_from(part.size).unwrap_or(usize::MAX);
+                    fits.push((*part).clone());
+                }
             }
-        }
-        if !any_over {
-            return Ok(false);
-        }
-        let budget = inflated.get();
-        let fit_total = parts
-            .iter()
-            .flatten()
-            .filter(|part| crate::zip::over_limit(part, budget).is_none())
-            .fold(0u64, |sum, part| sum.saturating_add(part.size));
-        let to_check = if fit_total <= budget as u64 { parts } else { check_on_skip };
-        for part in to_check.iter().flatten() {
-            crate::progress::check()?;
-            if crate::zip::over_limit(part, inflated.get()).is_none() {
-                check(part)?;
+            if any_over {
+                deferred_checks.extend(fits);
             }
-        }
-        Ok(true)
-    };
+            any_over
+        };
     // KML and KMZ members with ground overlays, which aren't drawn from a zip: each, and how many.
     let mut overlays_left: Vec<(String, usize)> = Vec::new();
     for n in shps {
@@ -8321,9 +8310,9 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         let cpg_entry = take(&mut entries, &base, "cpg");
         if skip_over_limit_group(
             &[prj_entry.as_ref(), cpg_entry.as_ref(), shx.as_ref(), Some(&shp), Some(&dbf)],
-            &[prj_entry.as_ref(), cpg_entry.as_ref(), shx.as_ref()],
             &mut over_limit,
-        )? {
+            &mut deferred_checks,
+        ) {
             continue;
         }
         let prj = prj_entry.map(|e| inflate(&e)).transpose()?.map(|b| String::from_utf8_lossy(&b).into_owned());
@@ -8396,7 +8385,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         let name = Path::new(&n).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
         let mif_entry = take(&mut entries, &base, "mif");
         let mid_entry = take(&mut entries, &base, "mid");
-        if skip_over_limit_group(&[mif_entry.as_ref(), mid_entry.as_ref()], &[mif_entry.as_ref()], &mut over_limit)? {
+        if skip_over_limit_group(&[mif_entry.as_ref(), mid_entry.as_ref()], &mut over_limit, &mut deferred_checks) {
             continue;
         }
         let mif = mif_entry.map(|e| inflate(&e)).transpose()?.unwrap_or_default();
@@ -8416,14 +8405,14 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         .filter_map(Option::take)
         .collect();
     others.sort_by(|a, b| a.name.cmp(&b.name));
-    let file_limit = max_bytes();
     for entry in others {
+        let file_limit = max_bytes();
         let n = entry.name.clone();
         let cpg_entry = if ext_of(&n) == "dbf" { take(&mut entries, &stem(&n), "cpg") } else { None };
         let entry_fits = crate::zip::over_limit(&entry, inflated.get()).is_none();
-        if skip_over_limit_group(&[Some(&entry), cpg_entry.as_ref()], &[Some(&entry), cpg_entry.as_ref()], &mut over_limit)? {
+        if skip_over_limit_group(&[Some(&entry), cpg_entry.as_ref()], &mut over_limit, &mut deferred_checks) {
             if entry_fits {
-                over_limit.push(format!("{n} is left out because its .cpg is past the size limit"));
+                over_limit.push(format!("{n} is left out because its .cpg is past the size limit or remaining archive allowance"));
             }
             continue;
         }
@@ -8573,6 +8562,18 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             continue;
         }
         check(entry)?;
+    }
+    // When at least one layer opens, CRC-check every deferred in-limit member of a skipped group
+    // within the remaining archive allowance, and report any that no longer fit.
+    if !out.is_empty() {
+        for entry in deferred_checks {
+            crate::progress::check()?;
+            if let Some(why) = crate::zip::over_limit(&entry, inflated.get()) {
+                over_limit.push(why);
+            } else {
+                check(&entry)?;
+            }
+        }
     }
     // At most this many skipped members are named; the rest are counted.
     const NAMED_SKIPPED: usize = 20;
@@ -17613,6 +17614,16 @@ mod tests {
         let bad_mid = patch_sizes(&wrong_crc(&mif_files, "big.mid"), &[("big.mif", 1033u32 << 20)]);
         let err = read_zip_layers("bad_mid.zip", &bad_mid, &CsvOptions::default()).err().unwrap().to_string();
         assert!(err.contains("big.mid is damaged (checksum mismatch)"), "{err}");
+
+        // 11. Aggregate-overflow Shapefile group with corrupt in-limit .shp still refuses the archive.
+        let agg_bad_shp = patch_sizes(&wrong_crc(&shp_files, "big.shp"), &[("big.dbf", crate::zip::MAX_TOTAL as u32)]);
+        let err = read_zip_layers("agg_bad_shp.zip", &agg_bad_shp, &CsvOptions::default()).err().unwrap().to_string();
+        assert!(err.contains("big.shp is damaged (checksum mismatch)"), "{err}");
+
+        // 12. Aggregate-overflow MapInfo group with corrupt in-limit .mif still refuses the archive.
+        let agg_bad_mif = patch_sizes(&wrong_crc(&mif_files, "big.mif"), &[("big.mid", crate::zip::MAX_TOTAL as u32)]);
+        let err = read_zip_layers("agg_bad_mif.zip", &agg_bad_mif, &CsvOptions::default()).err().unwrap().to_string();
+        assert!(err.contains("big.mif is damaged (checksum mismatch)"), "{err}");
     }
 
     /// A zipped Shapefile's rows are held to the whole-read budget at what its layer keeps: a wide
