@@ -8310,7 +8310,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         let name = Path::new(&n).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
         let mif_entry = take(&mut entries, &base, "mif");
         let mid_entry = take(&mut entries, &base, "mid");
-        if skip_over_limit_group(&[mif_entry.as_ref(), mid_entry.as_ref()], &[], &mut over_limit)? {
+        if skip_over_limit_group(&[mif_entry.as_ref(), mid_entry.as_ref()], &[mif_entry.as_ref()], &mut over_limit)? {
             continue;
         }
         let mif = mif_entry.map(|e| inflate(&e)).transpose()?.unwrap_or_default();
@@ -8330,10 +8330,15 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         .filter_map(Option::take)
         .collect();
     others.sort_by(|a, b| a.name.cmp(&b.name));
+    let file_limit = max_bytes();
     for entry in others {
         let n = entry.name.clone();
         let cpg_entry = if ext_of(&n) == "dbf" { take(&mut entries, &stem(&n), "cpg") } else { None };
-        if skip_over_limit_group(&[Some(&entry), cpg_entry.as_ref()], &[cpg_entry.as_ref()], &mut over_limit)? {
+        let entry_fits = crate::zip::over_limit(&entry, inflated.get()).is_none();
+        if skip_over_limit_group(&[Some(&entry), cpg_entry.as_ref()], &[Some(&entry), cpg_entry.as_ref()], &mut over_limit)? {
+            if entry_fits {
+                over_limit.push(format!("{n} is left out because its .cpg is past the size limit"));
+            }
             continue;
         }
         if ext_of(&n) == "mid" {
@@ -8342,10 +8347,9 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             continue;
         }
         let leaf = n.rsplit('/').next().unwrap_or(&n);
-        let file_limit = max_bytes();
         if is_delimited_name(leaf) && !is_gzip_text_name(leaf) && entry.size > file_limit {
             over_limit.push(format!(
-                "{n} is too large: it expands to {}, past the {} file size limit",
+                "{n} is too large: it expands to {}, past the {} a file may expand to",
                 size_said(entry.size, true),
                 size_said(file_limit, false)
             ));
@@ -8368,7 +8372,6 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             skipped.push(format!("{n} (past the {MAX_ZIP_LAYERS}-layer limit)"));
             continue;
         }
-        let leaf = n.rsplit('/').next().unwrap_or(&n);
         let plain = |reads: Vec<(Dataset, ReadReport)>| {
             reads.into_iter().map(|(dataset, report)| LayerRead { dataset, report, styles: Vec::new(), group: None }).collect::<Vec<_>>()
         };
@@ -17415,7 +17418,7 @@ mod tests {
         .unwrap();
         assert_eq!(read.iter().map(|l| l.dataset.name.as_str()).collect::<Vec<_>>(), ["small"]);
         let text = &read[0].report.messages.iter().find(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).unwrap().text;
-        assert!(text.contains("big.csv") && text.contains("file size limit"), "{text}");
+        assert!(text.contains("big.csv") && text.contains("a file may expand to"), "{text}");
 
         // Corrupt small member alongside oversized member still fails the archive.
         let corrupt = patch_sizes(&wrong_crc(&gtfs, "stops.txt"), &[("stop_times.txt", 1033u32 << 20)]);
@@ -17492,7 +17495,7 @@ mod tests {
         let read = read_zip_layers("over_cpg.zip", &over_cpg, &CsvOptions::default()).unwrap();
         assert_eq!(read.iter().map(|l| l.dataset.name.as_str()).collect::<Vec<_>>(), ["stops"]);
         let text = &read[0].report.messages.iter().find(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).unwrap().text;
-        assert!(text.contains("notes.cpg") && text.contains("1033 MiB"), "{text}");
+        assert!(text.contains("notes.dbf") && text.contains("notes.cpg") && text.contains("1033 MiB"), "{text}");
 
         // 6. Corrupt in-limit .dbf beside oversized .cpg still refuses the archive.
         let bad_dbf = patch_sizes(&wrong_crc(&dbf_files, "notes.dbf"), &[("notes.cpg", 1033u32 << 20)]);
