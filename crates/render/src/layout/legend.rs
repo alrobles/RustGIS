@@ -1474,9 +1474,14 @@ pub(super) fn left_out_rows<'a>(rows: &[LegendRow<'a>], dropped: &[usize]) -> Ve
                 _ => "",
             },
         };
-        match out.iter_mut().find(|(n, _)| n.as_str() == owner) {
-            Some((_, c)) => *c += 1,
-            None => out.push((owner.to_string(), 1)),
+        // A layer's rows are contiguous in `rows`, so the group just counted is almost always
+        // the match; only a change of layer scans the groups.
+        if let Some((_, c)) = out.last_mut().filter(|(n, _)| n.as_str() == owner) {
+            *c += 1;
+        } else if let Some((_, c)) = out.iter_mut().find(|(n, _)| n.as_str() == owner) {
+            *c += 1;
+        } else {
+            out.push((owner.to_string(), 1));
         }
     }
     out
@@ -2126,21 +2131,20 @@ pub(super) fn legend_headed(
             legend_line(pm, text, *at, *px, *ink, *face, (pass, opts.halo, ppp));
         }
         let mut x = r.x();
-        for k in 0..parts.len() {
-            let (part, width, range) = (parts[k], widths[k], ranges[k].clone());
+        for (k, ((part, width), range)) in parts.iter().zip(&widths).zip(&ranges).enumerate() {
             // The last has the rest of the box's width.
-            let right = if k + 1 < starts.len() { x + width * ppp * close_up } else { r.right() };
+            let right = if k + 1 < starts.len() { x + *width * ppp * close_up } else { r.right() };
             let Some(column) = Rect::from_ltrb(x, y, right, r.bottom()) else {
                 whole = false;
                 if pass == Pass::Ink {
-                    dropped.extend(ranges[k].start..m.rows.len());
+                    dropped.extend(range.start..m.rows.len());
                 }
                 break;
             };
             // The room left of it that holds nothing: none at the box's edge, the gap between columns
             // as drawn after it.
             let lead = if k == 0 { 0.0 } else { gap * ppp * close_up };
-            let stop = legend_column(pm, column, part, (columns > 1, lead), map, &opts, ink, ppp, (pass, &mut undrawn));
+            let stop = legend_column(pm, column, *part, (columns > 1, lead), map, &opts, ink, ppp, (pass, &mut undrawn));
             if pass == Pass::Ink && stop < part.rows.len() {
                 dropped.extend(range.start + stop..range.end);
             }

@@ -358,7 +358,8 @@ const NOTICE_NAMES_BYTES: usize = 4 * 1024;
 /// ([`legend_fit_warnings`]), as a loss where rows are left out: a legend can stop fitting after it
 /// is set, as when a layer is added to its map. One notice a reason, with how many legends it is
 /// true of and which, by name (shortened, as [`crate::project::short_name`] does) and id, the first
-/// ten that fit [`NOTICE_NAMES_BYTES`], as a scale bar's notices count theirs.
+/// ten that fit [`NOTICE_NAMES_BYTES`], as a scale bar's notices count theirs; a legend that left
+/// rows out also says how many, and of which layer or heading ([`dropped_rows_said`], #5508).
 pub(in crate::cmd::layout) fn say_unfitted_legends(s: &mut Session, unfitted: &[rustgis_render::layout::UnfittedLegend]) {
     let listed: Vec<_> = unfitted.iter().map(|l| (None, l.clone())).collect();
     say_unfitted_legends_in(s, &listed);
@@ -444,7 +445,7 @@ fn dropped_rows_said(left_out: &[(String, usize)]) -> String {
     let mut parts: Vec<String> =
         left_out.iter().take(10).map(|(name, n)| if name.is_empty() { rows(*n) } else { format!("{n}{}", of(name)) }).collect();
     if left_out.len() > 10 {
-        parts.push(format!("and {} more", left_out.len() - 10));
+        parts.push(format!("and {} more layers or headings", left_out.len() - 10));
     }
     format!("{}: {}", rows(total), parts.join(", "))
 }
@@ -1671,7 +1672,10 @@ mod tests {
         // Past ten groups the list is cut, as the legends' names are.
         let many: Vec<(String, usize)> = (0..12).map(|i| (format!("l{i}"), 1)).collect();
         let groups = (0..10).map(|i| format!("1 of \"l{i}\"")).collect::<Vec<_>>().join(", ");
-        assert_eq!(said(&[cut(5, "Many", many)]), [format!("Legend \"Many\" (5) [12 rows: {groups}, and 2 more]: {reason}")]);
+        assert_eq!(
+            said(&[cut(5, "Many", many)]),
+            [format!("Legend \"Many\" (5) [12 rows: {groups}, and 2 more layers or headings]: {reason}")]
+        );
     }
 
     /// Each legend's name carries its rows-left-out detail, so ten long-named legends would pass
