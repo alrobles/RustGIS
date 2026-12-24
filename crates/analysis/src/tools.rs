@@ -11365,7 +11365,8 @@ fn tabulate_intersection_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, 
         class_groups.iter().enumerate().flat_map(|(ci, group)| group.rows.iter().map(move |&r| (ci, r))).collect();
     let zone_masks: Vec<&MultiPolygon<f64>> = zone_list.iter().map(|z| &z.mask).collect();
     let use_cache = !sum_fields.is_empty();
-    let mut max_hits = 0usize;
+    // Until the estimate below measures it, a feature could meet every zone.
+    let mut max_hits = zone_list.len();
     let threads = geometry_threads(items.len(), threads, || {
         // When sum fields are present, MaskCache uses half the scratch budget, so double the
         // per-feature estimate so workers take at most the other half (matching Clip).
@@ -11389,7 +11390,8 @@ fn tabulate_intersection_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, 
     // Reused across features during the serial merge so sum values need no per-feature allocation.
     let mut values: Vec<Option<f64>> = Vec::with_capacity(sum_fields.len());
     // Bound staged TabulateFeature headers and per-hit bookkeeping to a quarter of the scratch
-    // budget per batch (the cut Geometry pieces move straight into `cells`).
+    // budget per batch. The pieces each feature cut stay in `worked` until the batch's ordered
+    // merge moves them into `cells`; the budget counts only the headers and per-hit bookkeeping.
     let per_feat = size_of::<TabulateFeature>().saturating_add(max_hits.max(1).saturating_mul(size_of::<(usize, Geometry, f64)>()));
     let budget_batch = (crate::parallel::scratch_budget() / 4 / per_feat.max(1)).max(1);
     let batch_len = threads.max(1).saturating_mul(TABULATE_BATCH).min(budget_batch).max(1);
