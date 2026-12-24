@@ -217,6 +217,9 @@ requirements also cover executable task steps, replayable history and notebook c
 The same saved containers require `terrain-method` for `raster.function` or `raster.functionChain`
 terrain steps (`slope`, `aspect`, `hillshade`) with `"method": "ground"`, so older readers refuse
 instead of running them as planar; omitted `method` and `"planar"` require nothing extra.
+They require `terrain-edges` for those steps with `"computeEdges": false`, so older readers
+refuse instead of computing the clamped or centre-filled edges the step asks to leave empty;
+omitted `computeEdges` and `true` require nothing extra.
 The same saved containers require `tabulate-intersection-unit` for Tabulate Intersection
 with a non-default `areaUnit`, so older readers refuse instead of silently using km².
 Omitted units and explicit `km2` require nothing extra; omitted zone fields need no

@@ -47,7 +47,13 @@ fn slope_leaves_cells_beside_nodata_and_the_edge_empty_when_asked() {
     let (computed, notes) =
         run_pixels_and_notes(dem(), "raster.function", json!({"layer": "dem", "function": "slope", "name": "out"}), "out");
     assert!(notes.iter().any(|(t, _)| t.contains("clamped boundary") && t.contains("centre height")), "{notes:?}");
-    assert!(computed[0].is_finite() && computed[16].is_finite() && computed[24] == rustgis_analysis::rasterops::NODATA);
+    // The sampled cells are computed, not the empty sentinel (also finite).
+    assert!(
+        computed[0] != rustgis_analysis::rasterops::NODATA
+            && computed[16] != rustgis_analysis::rasterops::NODATA
+            && computed[24] == rustgis_analysis::rasterops::NODATA,
+        "{computed:?}"
+    );
 
     let (empty, notes) = run_pixels_and_notes(
         dem(),
@@ -81,7 +87,11 @@ fn aspect_and_hillshade_take_the_same_option() {
         let empty_value = if function == "hillshade" { 0.0 } else { rustgis_analysis::rasterops::NODATA };
         assert!(edge_cells_empty(&empty, empty_value), "{function}: {empty:?}");
         assert!(!notes.iter().any(|(t, _)| t.contains("clamped boundary") || t.contains("centre height")), "{function}: {notes:?}");
-        assert!(computed[0].is_finite() && computed[16].is_finite());
+        // The sampled cells are computed, not the empty sentinel (also finite).
+        assert!(
+            computed[0].is_finite() && computed[16].is_finite() && computed[0] != empty_value && computed[16] != empty_value,
+            "{function}: {computed:?}"
+        );
     }
 }
 
