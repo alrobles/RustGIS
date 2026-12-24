@@ -8155,10 +8155,6 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     let take = |entries: &mut Vec<Option<crate::zip::Entry>>, base: &str, ext: &str| -> Option<crate::zip::Entry> {
         entries.iter_mut().find(|e| e.as_ref().is_some_and(|e| ext_of(&e.name) == ext && stem(&e.name) == base))?.take()
     };
-    // A small member read whole.
-    let take_whole = |entries: &mut Vec<Option<crate::zip::Entry>>, base: &str, ext: &str| -> Result<Option<Vec<u8>>> {
-        take(entries, base, ext).map(|e| inflate(&e)).transpose()
-    };
     let cst_names = cst_names.into_inner();
     let mut out = Vec::new();
     // Members that couldn't be read are skipped, and said in the first layer's report.
@@ -8166,15 +8162,33 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     // Members whose expanded size passes the member, archive or per-file limit, reported with
     // `LossCode::DroppedOverLimit` while the other members still open (#5515).
     let mut over_limit: Vec<String> = Vec::new();
-    let group_over_limit = |parts: &[Option<&crate::zip::Entry>]| -> Option<String> {
+    // When any member of a group exceeds its limit, skip the whole group without consuming budget
+    // for the oversized member(s), record every over-limit reason, and still CRC-check each
+    // in-limit member so corruption refuses the archive as before (#5515).
+    let skip_over_limit_group = |parts: &[Option<&crate::zip::Entry>],
+                                 check_on_skip: &[Option<&crate::zip::Entry>],
+                                 over_limit: &mut Vec<String>|
+     -> Result<bool> {
         let mut room = inflated.get();
+        let mut any_over = false;
         for part in parts.iter().flatten() {
             if let Some(why) = crate::zip::over_limit(part, room) {
-                return Some(why);
+                over_limit.push(why);
+                any_over = true;
+            } else {
+                room -= usize::try_from(part.size).unwrap_or(usize::MAX);
             }
-            room -= usize::try_from(part.size).unwrap_or(usize::MAX);
         }
-        None
+        if !any_over {
+            return Ok(false);
+        }
+        for part in check_on_skip.iter().flatten() {
+            crate::progress::check()?;
+            if crate::zip::over_limit(part, inflated.get()).is_none() {
+                check(part)?;
+            }
+        }
+        Ok(true)
     };
     // KML and KMZ members with ground overlays, which aren't drawn from a zip: each, and how many.
     let mut overlays_left: Vec<(String, usize)> = Vec::new();
@@ -8210,8 +8224,11 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         let shx = take(&mut entries, &base, "shx");
         let prj_entry = take(&mut entries, &base, "prj");
         let cpg_entry = take(&mut entries, &base, "cpg");
-        if let Some(why) = group_over_limit(&[prj_entry.as_ref(), cpg_entry.as_ref(), shx.as_ref(), Some(&shp), Some(&dbf)]) {
-            over_limit.push(why);
+        if skip_over_limit_group(
+            &[prj_entry.as_ref(), cpg_entry.as_ref(), shx.as_ref(), Some(&shp), Some(&dbf)],
+            &[prj_entry.as_ref(), cpg_entry.as_ref(), shx.as_ref()],
+            &mut over_limit,
+        )? {
             continue;
         }
         let prj = prj_entry.map(|e| inflate(&e)).transpose()?.map(|b| String::from_utf8_lossy(&b).into_owned());
@@ -8284,8 +8301,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         let name = Path::new(&n).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
         let mif_entry = take(&mut entries, &base, "mif");
         let mid_entry = take(&mut entries, &base, "mid");
-        if let Some(why) = group_over_limit(&[mif_entry.as_ref(), mid_entry.as_ref()]) {
-            over_limit.push(why);
+        if skip_over_limit_group(&[mif_entry.as_ref(), mid_entry.as_ref()], &[mif_entry.as_ref()], &mut over_limit)? {
             continue;
         }
         let mif = mif_entry.map(|e| inflate(&e)).transpose()?.unwrap_or_default();
@@ -8307,8 +8323,8 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     others.sort_by(|a, b| a.name.cmp(&b.name));
     for entry in others {
         let n = entry.name.clone();
-        if let Some(why) = crate::zip::over_limit(&entry, inflated.get()) {
-            over_limit.push(why);
+        let cpg_entry = if ext_of(&n) == "dbf" { take(&mut entries, &stem(&n), "cpg") } else { None };
+        if skip_over_limit_group(&[Some(&entry), cpg_entry.as_ref()], &[Some(&entry), cpg_entry.as_ref()], &mut over_limit)? {
             continue;
         }
         if ext_of(&n) == "mid" {
@@ -8337,6 +8353,9 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             }
         }
         if out.len() >= MAX_ZIP_LAYERS {
+            if let Some(cpg) = cpg_entry {
+                check(&cpg)?;
+            }
             skipped.push(format!("{n} (past the {MAX_ZIP_LAYERS}-layer limit)"));
             continue;
         }
@@ -8349,7 +8368,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         let mut member_overlays = None;
         // A city model has many layers.
         let read = if ext_of(&n) == "dbf" {
-            let cpg = take_whole(&mut entries, &stem(&n), "cpg")?;
+            let cpg = cpg_entry.map(|e| inflate(&e)).transpose()?;
             let name = Path::new(leaf).file_stem().and_then(|s| s.to_str()).unwrap_or("table");
             let mut advisory = crate::loss::Notes::new();
             if encoding.is_none() {
@@ -17405,6 +17424,76 @@ mod tests {
         assert_eq!(read.iter().map(|l| l.dataset.name.as_str()).collect::<Vec<_>>(), ["small"]);
         let text = &read[0].report.messages.iter().find(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).unwrap().text;
         assert!(text.contains("big.shp") && text.contains("1536 MiB"), "{text}");
+    }
+
+    #[test]
+    fn zip_over_limit_groups_report_all_oversized_members_and_check_in_limit_sidecars() {
+        let patch_sizes = |zip: &[u8], sizes: &[(&str, u32)]| {
+            let mut out = zip.to_vec();
+            let mut at = 0;
+            while let Some(i) = out.get(at..).and_then(|z| z.windows(4).position(|w| w == b"PK\x01\x02")).map(|i| at + i) {
+                let len = usize::from(u16::from_le_bytes([out[i + 28], out[i + 29]]));
+                let name = String::from_utf8_lossy(&out[i + 46..i + 46 + len]).into_owned();
+                if let Some((_, size)) = sizes.iter().find(|(n, _)| *n == name) {
+                    out[i + 24..i + 28].copy_from_slice(&size.to_le_bytes());
+                }
+                at = i + 46;
+            }
+            out
+        };
+        let stops = ("stops.txt".to_string(), b"stop_id\ns1\n".to_vec());
+        let mut ds = Dataset::new("big", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Int(1)]);
+        let (parts, _) = shapefile_parts(&ds).unwrap();
+        let dbf_bytes = parts.iter().find(|(e, _)| *e == "dbf").unwrap().1.clone();
+
+        // 1. Shapefile group with both big.shp and big.dbf oversized reports both members.
+        let mut shp_files = vec![stops.clone()];
+        shp_files.extend(parts.iter().map(|(e, b)| (format!("big.{e}"), b.clone())));
+        if !shp_files.iter().any(|(n, _)| n == "big.prj") {
+            shp_files.push(("big.prj".into(), b"GEOGCS[\"WGS 84\"]".to_vec()));
+        }
+        let dual_shp = patch_sizes(&crate::zip::write(&shp_files).unwrap(), &[("big.shp", 1033u32 << 20), ("big.dbf", 1033u32 << 20)]);
+        let read = read_zip_layers("dual_shp.zip", &dual_shp, &CsvOptions::default()).unwrap();
+        assert_eq!(read.iter().map(|l| l.dataset.name.as_str()).collect::<Vec<_>>(), ["stops"]);
+        let text = &read[0].report.messages.iter().find(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).unwrap().text;
+        assert!(text.contains("big.shp") && text.contains("big.dbf"), "{text}");
+
+        // 2. MapInfo pair with both big.mif and big.mid oversized reports both members.
+        let mif_files = vec![stops.clone(), ("big.mif".into(), b"Version 300\n".to_vec()), ("big.mid".into(), b"1\n".to_vec())];
+        let dual_mif = patch_sizes(&crate::zip::write(&mif_files).unwrap(), &[("big.mif", 1033u32 << 20), ("big.mid", 1033u32 << 20)]);
+        let read = read_zip_layers("dual_mif.zip", &dual_mif, &CsvOptions::default()).unwrap();
+        assert_eq!(read.iter().map(|l| l.dataset.name.as_str()).collect::<Vec<_>>(), ["stops"]);
+        let text = &read[0].report.messages.iter().find(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).unwrap().text;
+        assert!(text.contains("big.mif") && text.contains("big.mid"), "{text}");
+
+        // 3. Corrupt in-limit .prj beside oversized .shp still refuses the archive.
+        let bad_prj = patch_sizes(&wrong_crc(&shp_files, "big.prj"), &[("big.shp", 1033u32 << 20)]);
+        let err = read_zip_layers("bad_prj.zip", &bad_prj, &CsvOptions::default()).err().unwrap().to_string();
+        assert!(err.contains("big.prj is damaged (checksum mismatch)"), "{err}");
+
+        // 4. Corrupt in-limit .mif beside oversized .mid still refuses the archive.
+        let bad_mif = patch_sizes(&wrong_crc(&mif_files, "big.mif"), &[("big.mid", 1033u32 << 20)]);
+        let err = read_zip_layers("bad_mif.zip", &bad_mif, &CsvOptions::default()).err().unwrap().to_string();
+        assert!(err.contains("big.mif is damaged (checksum mismatch)"), "{err}");
+
+        // 5. Standalone .dbf + oversized .cpg skips notes.dbf without aborting the archive.
+        let dbf_files = vec![stops.clone(), ("notes.dbf".into(), dbf_bytes), ("notes.cpg".into(), b"UTF-8".to_vec())];
+        let over_cpg = patch_sizes(&crate::zip::write(&dbf_files).unwrap(), &[("notes.cpg", 1033u32 << 20)]);
+        let read = read_zip_layers("over_cpg.zip", &over_cpg, &CsvOptions::default()).unwrap();
+        assert_eq!(read.iter().map(|l| l.dataset.name.as_str()).collect::<Vec<_>>(), ["stops"]);
+        let text = &read[0].report.messages.iter().find(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).unwrap().text;
+        assert!(text.contains("notes.cpg") && text.contains("1033 MiB"), "{text}");
+
+        // 6. Corrupt in-limit .dbf beside oversized .cpg still refuses the archive.
+        let bad_dbf = patch_sizes(&wrong_crc(&dbf_files, "notes.dbf"), &[("notes.cpg", 1033u32 << 20)]);
+        let err = read_zip_layers("bad_dbf.zip", &bad_dbf, &CsvOptions::default()).err().unwrap().to_string();
+        assert!(err.contains("notes.dbf is damaged (checksum mismatch)"), "{err}");
+
+        // 7. Corrupt in-limit .cpg beside valid .dbf still refuses the archive.
+        let bad_cpg = wrong_crc(&dbf_files, "notes.cpg");
+        let err = read_zip_layers("bad_cpg.zip", &bad_cpg, &CsvOptions::default()).err().unwrap().to_string();
+        assert!(err.contains("notes.cpg is damaged (checksum mismatch)"), "{err}");
     }
 
     /// A zipped Shapefile's rows are held to the whole-read budget at what its layer keeps: a wide
