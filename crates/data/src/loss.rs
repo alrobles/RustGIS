@@ -273,7 +273,7 @@ loss_codes! {
         "dropped.over-limit",
         Dropped,
         "RustGIS included only part of the data because it is past a size limit.",
-        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it."
+        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it. In Simulation, lower the rate or count, simulate fewer polygons at a time, or split multi-part and thin polygons first."
     ),
     DroppedGlyph => (
         "dropped.glyph",
@@ -704,7 +704,7 @@ loss_codes! {
     ApproximatedResolution => (
         "approximated.resolution",
         Approximated,
-        "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
+        "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser).",
         "Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back."
     ),
     ApproximatedTerrainTiles => (

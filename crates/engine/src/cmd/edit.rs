@@ -2531,13 +2531,14 @@ pub(crate) fn script_table(
     let Target::Table(i) = target(s, p)? else { return run(s) };
     let table = s.project.tables.get(i).ok_or("no such table")?;
     let (opened, id, input, mark) = (s.opened, table.id, table.dataset.clone(), s.notice_mark());
+    let given = s.losses_given().to_vec();
     let answer = run(s).and_then(|answer| {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         Ok(answer)
     });
     let result = answer.clone().and_then(|answer| {
         let output = s.project.table(id).ok_or("no such table")?.dataset.clone();
-        Ok((output, answer, s.notices_since(mark).to_vec()))
+        Ok((output, answer, s.said_since(mark, &given, command.to_string().into())))
     });
     if let Some(Ahead::Recording(ran)) = &mut s.tools_ahead {
         ran.push(RanAhead::Table(Box::new(ScriptTableEdit {
@@ -2577,8 +2578,9 @@ pub(crate) fn table_ahead(s: &Session, command: &str, p: &Json) -> Result<Option
             copy.map_mut().editing.settings.enabled = editing;
             let answer = handler(&mut copy, &p)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            let said = copy.take_said(crate::notice_text::NoticeText::term(name));
             let output = copy.project.tables.into_iter().next().ok_or("no such table")?.dataset;
-            Ok((output, answer, copy.notices))
+            Ok((output, answer, said))
         })();
         TableEdit { opened, id, input, result }
     })))
@@ -2631,7 +2633,7 @@ fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::rea
                     Ok::<_, String>((fields, range))
                 })
                 .transpose()?;
-            Ok((output, answer, copy.notices, diagram_range))
+            Ok((output, answer, copy.take_said(crate::notice_text::NoticeText::term(name)), diagram_range))
         })();
         LayerSchema { opened, id, instance, input, result }
     }))
@@ -2970,7 +2972,18 @@ fn calculation_notices(s: &mut Session, field: &str, ty: FieldType, losses: &Wri
 
 /// Whether Calculate Field reads `expr` (the error is the expression language's).
 pub fn check_calculation(expr: &str, ds: &rustgis_data::Dataset) -> Result<(), String> {
-    Calculation::parse(expr, ds).map(|_| ())
+    read_calculation(expr, ds).map(|_| ())
+}
+
+/// A Calculate Field expression that reads, for a dialog to keep between frames
+/// ([`read_calculation`]).
+pub struct CheckedCalculation(Calculation);
+
+/// Reads `expr` as Calculate Field does. One with an area looks at every geometry of `ds` (without
+/// Cancel), and is refused when one's can't be measured: what it gives holds while `ds` has the
+/// same fields, rows and coordinate system.
+pub fn read_calculation(expr: &str, ds: &rustgis_data::Dataset) -> Result<CheckedCalculation, String> {
+    Calculation::parse(expr, ds).map(CheckedCalculation)
 }
 
 /// One row of a Calculate Field preview: the value the field would hold, what writing it loses,
@@ -3006,8 +3019,18 @@ pub fn preview_calculation(
     rows: &[usize],
     design: Option<&rustgis_map::design::Design>,
 ) -> Result<Vec<CalculationPreview>, String> {
+    preview_checked(&read_calculation(expr, ds)?, ds, field, rows, design)
+}
+
+/// [`preview_calculation`] for an expression already read against `ds` as it is now.
+pub fn preview_checked(
+    CheckedCalculation(calc): &CheckedCalculation,
+    ds: &rustgis_data::Dataset,
+    field: usize,
+    rows: &[usize],
+    design: Option<&rustgis_map::design::Design>,
+) -> Result<Vec<CalculationPreview>, String> {
     use rustgis_map::design::RuleKind;
-    let calc = Calculation::parse(expr, ds)?;
     let ty = ds.fields.get(field).map(|f| f.ty).ok_or("no field")?;
     // The dialog asks every frame, so the one-row copy and the rules are skipped unless they
     // change the answer: the layer has a check (a domain, an allowed combination or a constraint
