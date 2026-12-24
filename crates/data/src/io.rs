@@ -8164,7 +8164,9 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     let mut over_limit: Vec<String> = Vec::new();
     // When any member of a group exceeds its limit, skip the whole group without consuming budget
     // for the oversized member(s), record every over-limit reason, and still CRC-check each
-    // in-limit member so corruption refuses the archive as before (#5515).
+    // in-limit member: all of them (including core members) when the remaining parts fit together
+    // in the archive allowance, or only the metadata sidecars (`check_on_skip`) when the core
+    // members themselves exceed the aggregate budget (#5515).
     let skip_over_limit_group = |parts: &[Option<&crate::zip::Entry>],
                                  check_on_skip: &[Option<&crate::zip::Entry>],
                                  over_limit: &mut Vec<String>|
@@ -8182,7 +8184,14 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         if !any_over {
             return Ok(false);
         }
-        for part in check_on_skip.iter().flatten() {
+        let budget = inflated.get();
+        let fit_total = parts
+            .iter()
+            .flatten()
+            .filter(|part| crate::zip::over_limit(part, budget).is_none())
+            .fold(0u64, |sum, part| sum.saturating_add(part.size));
+        let to_check = if fit_total <= budget as u64 { parts } else { check_on_skip };
+        for part in to_check.iter().flatten() {
             crate::progress::check()?;
             if crate::zip::over_limit(part, inflated.get()).is_none() {
                 check(part)?;
@@ -8301,7 +8310,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         let name = Path::new(&n).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
         let mif_entry = take(&mut entries, &base, "mif");
         let mid_entry = take(&mut entries, &base, "mid");
-        if skip_over_limit_group(&[mif_entry.as_ref(), mid_entry.as_ref()], &[mif_entry.as_ref()], &mut over_limit)? {
+        if skip_over_limit_group(&[mif_entry.as_ref(), mid_entry.as_ref()], &[], &mut over_limit)? {
             continue;
         }
         let mif = mif_entry.map(|e| inflate(&e)).transpose()?.unwrap_or_default();
@@ -8324,7 +8333,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     for entry in others {
         let n = entry.name.clone();
         let cpg_entry = if ext_of(&n) == "dbf" { take(&mut entries, &stem(&n), "cpg") } else { None };
-        if skip_over_limit_group(&[Some(&entry), cpg_entry.as_ref()], &[Some(&entry), cpg_entry.as_ref()], &mut over_limit)? {
+        if skip_over_limit_group(&[Some(&entry), cpg_entry.as_ref()], &[cpg_entry.as_ref()], &mut over_limit)? {
             continue;
         }
         if ext_of(&n) == "mid" {
@@ -17494,6 +17503,21 @@ mod tests {
         let bad_cpg = wrong_crc(&dbf_files, "notes.cpg");
         let err = read_zip_layers("bad_cpg.zip", &bad_cpg, &CsvOptions::default()).err().unwrap().to_string();
         assert!(err.contains("notes.cpg is damaged (checksum mismatch)"), "{err}");
+
+        // 8. Corrupt in-limit .dbf beside oversized .shp still refuses the archive.
+        let bad_shp_dbf = patch_sizes(&wrong_crc(&shp_files, "big.dbf"), &[("big.shp", 1033u32 << 20)]);
+        let err = read_zip_layers("bad_shp_dbf.zip", &bad_shp_dbf, &CsvOptions::default()).err().unwrap().to_string();
+        assert!(err.contains("big.dbf is damaged (checksum mismatch)"), "{err}");
+
+        // 9. Corrupt in-limit .shp beside oversized .dbf still refuses the archive.
+        let bad_shp = patch_sizes(&wrong_crc(&shp_files, "big.shp"), &[("big.dbf", 1033u32 << 20)]);
+        let err = read_zip_layers("bad_shp.zip", &bad_shp, &CsvOptions::default()).err().unwrap().to_string();
+        assert!(err.contains("big.shp is damaged (checksum mismatch)"), "{err}");
+
+        // 10. Corrupt in-limit .mid beside oversized .mif still refuses the archive.
+        let bad_mid = patch_sizes(&wrong_crc(&mif_files, "big.mid"), &[("big.mif", 1033u32 << 20)]);
+        let err = read_zip_layers("bad_mid.zip", &bad_mid, &CsvOptions::default()).err().unwrap().to_string();
+        assert!(err.contains("big.mid is damaged (checksum mismatch)"), "{err}");
     }
 
     /// A zipped Shapefile's rows are held to the whole-read budget at what its layer keeps: a wide
