@@ -381,10 +381,17 @@ pub(in crate::cmd) fn say_unfitted_legends_in(
         let left_out = legend_fit_warnings(l.fit, l.columns, (false, l.too_tall));
         for reason in legend_fit_warnings(l.fit, l.columns, (l.too_wide, l.too_tall)) {
             let cut = left_out.contains(&reason);
+            // The rows it left out, counted by layer, as its name says them (#5508).
+            let named = if cut {
+                let rows = dropped_rows_said(&l.left_out);
+                if rows.is_empty() { named.clone() } else { format!("{named} [{rows}]") }
+            } else {
+                named.clone()
+            };
             match said.iter_mut().find(|(r, ..)| *r == reason) {
                 Some((.., legends)) if legends.iter().any(|(at, _)| *at == legend) => {}
-                Some((.., legends)) => legends.push((legend, named.clone())),
-                None => said.push((reason, cut, vec![(legend, named.clone())])),
+                Some((.., legends)) => legends.push((legend, named)),
+                None => said.push((reason, cut, vec![(legend, named)])),
             }
         }
     }
@@ -401,6 +408,29 @@ pub(in crate::cmd) fn say_unfitted_legends_in(
             s.warn(notice);
         }
     }
+}
+
+/// What the rows a legend left out say of themselves (#5508): how many, and of which layer or
+/// heading, in the order first met — `85 rows of "zones"`, or `85 rows: 60 of "zones", 25 rows`.
+fn dropped_rows_said(left_out: &[(String, usize)]) -> String {
+    let total: usize = left_out.iter().map(|(_, n)| *n).sum();
+    if total == 0 {
+        return String::new();
+    }
+    let rows = |n: usize| if n == 1 { "1 row".to_string() } else { format!("{n} rows") };
+    let of = |name: &str| format!(" of \"{}\"", crate::project::short_name(name));
+    if let [(name, n)] = left_out {
+        return if name.is_empty() { rows(*n) } else { format!("{}{}", rows(*n), of(name)) };
+    }
+    let parts: Vec<String> = left_out
+        .iter()
+        .map(
+            |(name, n)| {
+                if name.is_empty() { rows(*n) } else { format!("{}{}", if *n == 1 { "1".to_string() } else { n.to_string() }, of(name)) }
+            },
+        )
+        .collect();
+    format!("{}: {}", rows(total), parts.join(", "))
 }
 
 /// What a scale bar is given that changes its labels (#2581): its text size (`null` included, which
@@ -1583,6 +1613,7 @@ mod tests {
             columns: 1,
             too_wide,
             too_tall,
+            left_out: Vec::new(),
         };
         let shrunk = "even with its text shrunk to 4 points";
         let past = format!("the legend lists more than fits its box's width {shrunk}: the ends of long labels run past it");
@@ -1595,6 +1626,31 @@ mod tests {
                 cut(7, "Roads", (true, true))
             ]),
             [format!("Legend \"Roads\" (7): {past}"), format!("2 legends (\"Rivers\" (8), \"Roads\" (7)): {left_out}")]
+        );
+    }
+
+    /// A legend that leaves rows out says how many and of which layer or heading they were
+    /// (#5508): all of one layer's as `N rows of "layer"`, of several with the unnamed counted
+    /// apart, in the order first met.
+    #[test]
+    fn a_cut_legend_says_the_rows_it_left_out_by_layer() {
+        let cut = |id: u32, name: &str, left_out: Vec<(String, usize)>| UnfittedLegend {
+            id,
+            name: name.into(),
+            fit: LegendFit::AdjustSize,
+            columns: 1,
+            too_wide: false,
+            too_tall: true,
+            left_out,
+        };
+        let reason = "the legend lists more than fits its box even with its text shrunk to 4 points: its last rows or the ends of long labels are left out";
+        assert_eq!(
+            said(&[cut(3, "Overview", vec![("zones".into(), 85)])]),
+            [format!("Legend \"Overview\" (3) [85 rows of \"zones\"]: {reason}")]
+        );
+        assert_eq!(
+            said(&[cut(4, "Atlas", vec![("zones".into(), 60), (String::new(), 10), ("streams".into(), 15)])]),
+            [format!("Legend \"Atlas\" (4) [85 rows: 60 of \"zones\", 10 rows, 15 of \"streams\"]: {reason}")]
         );
     }
 }

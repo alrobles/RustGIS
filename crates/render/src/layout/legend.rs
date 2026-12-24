@@ -1018,6 +1018,9 @@ pub struct UnfittedLegend {
     pub columns: usize,
     pub too_wide: bool,
     pub too_tall: bool,
+    /// The rows its drawing left out, counted by the layer or heading each belongs to, in the
+    /// order first met ([`Fitted::left_out`]); empty unless `too_tall`.
+    pub left_out: Vec<(String, usize)>,
 }
 
 thread_local! {
@@ -1071,6 +1074,7 @@ pub(super) fn unfitted((id, name): (u32, &str), fit: LegendFit, fitted: &Fitted)
                 columns: fitted.columns,
                 too_wide: fitted.too_wide,
                 too_tall: fitted.too_tall,
+                left_out: fitted.left_out.clone(),
             });
         }
     });
@@ -1197,13 +1201,16 @@ pub(super) struct Fitted {
     starts: Vec<usize>,
     pub(super) too_wide: bool,
     pub(super) too_tall: bool,
+    /// The rows the drawing left out, counted by the layer or heading each belongs to, in the
+    /// order first met ([`left_out_rows`]); empty unless `too_tall`.
+    pub(super) left_out: Vec<(String, usize)>,
 }
 
 impl Fitted {
     /// A fit's verdict alone, for a test of what is listed.
     #[cfg(test)]
     pub(super) fn verdict(columns: usize, too_wide: bool, too_tall: bool) -> Fitted {
-        Fitted { columns, size: 1.0, text_size: 9.0, starts: vec![0], too_wide, too_tall }
+        Fitted { columns, size: 1.0, text_size: 9.0, starts: vec![0], too_wide, too_tall, left_out: Vec::new() }
     }
 
     /// Neither wider nor taller than its room.
@@ -1330,7 +1337,7 @@ impl Trials<'_, '_> {
         let listed = !self.rows.is_empty();
         let (too_wide, too_tall) = (listed && beyond(width, self.room.0, size), listed && beyond(tallest, self.room.1, size));
         let columns = if broken(self.rows) { starts.len() } else { columns };
-        Fitted { columns, size, text_size: pt, starts, too_wide, too_tall }
+        Fitted { columns, size, text_size: pt, starts, too_wide, too_tall, left_out: Vec::new() }
     }
 
     /// The rows' measures at `size` times the default as the room draws them
@@ -1440,6 +1447,31 @@ fn largest_fitting(text_size: f64, mut try_at: impl FnMut(f64) -> (Fitted, bool)
         }
     }
     best
+}
+
+/// The rows `dropped` (indices into `rows`) a legend too tall for its box left undrawn, counted by
+/// the layer or heading each belongs to, in the order first met. A row naming no layer or block
+/// counts under the last one named; the column breaks and underlines that take no room count under
+/// none.
+fn left_out_rows<'a>(rows: &[LegendRow<'a>], dropped: &[usize]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    let mut current = "";
+    for &i in dropped {
+        let Some(row) = rows.get(i) else { continue };
+        match row {
+            LegendRow::Break | LegendRow::OneRow | LegendRow::Under => continue,
+            LegendRow::Plain(l, ..) | LegendRow::Class(l, ..) | LegendRow::Sizes(l, ..) | LegendRow::Heat(l, ..) => {
+                current = l.name.as_str();
+            }
+            LegendRow::Head(name) | LegendRow::Heading(name) => current = name.as_ref(),
+            LegendRow::Picture(_) => {}
+        }
+        match out.iter_mut().find(|(n, _)| n.as_str() == current) {
+            Some((_, c)) => *c += 1,
+            None => out.push((current.to_string(), 1)),
+        }
+    }
+    out
 }
 
 /// The row each column of the rows `m` in `columns` columns starts at as the page draws them: as
@@ -2075,22 +2107,36 @@ pub(super) fn legend_headed(
     let passes: &[Pass] = if opts.halo.on { &[Pass::Halos, Pass::Ink] } else { &[Pass::Ink] };
     let mut undrawn = details::Undrawn::default();
     let mut whole = true;
+    // The rows each column holds and where they start in `rows`, kept for the count of what a
+    // legend too tall for its box leaves out, made on the ink pass that draws them last.
+    let parts: Vec<Measured> = m.parts(&starts).collect();
+    let widths = column_widths(m, &starts);
+    let ranges: Vec<std::ops::Range<usize>> = column_ranges(&starts, m.rows.len()).collect();
+    let mut dropped: Vec<usize> = Vec::new();
     for &pass in passes {
         for (text, at, px, ink, face) in &head {
             legend_line(pm, text, *at, *px, *ink, *face, (pass, opts.halo, ppp));
         }
         let mut x = r.x();
-        for (k, (part, width)) in m.parts(&starts).zip(column_widths(m, &starts)).enumerate() {
+        for k in 0..parts.len() {
+            let (part, width, range) = (parts[k], widths[k], ranges[k].clone());
             // The last has the rest of the box's width.
             let right = if k + 1 < starts.len() { x + width * ppp * close_up } else { r.right() };
             let Some(column) = Rect::from_ltrb(x, y, right, r.bottom()) else {
                 whole = false;
+                if pass == Pass::Ink {
+                    dropped.extend(ranges[k].start..m.rows.len());
+                }
                 break;
             };
             // The room left of it that holds nothing: none at the box's edge, the gap between columns
             // as drawn after it.
             let lead = if k == 0 { 0.0 } else { gap * ppp * close_up };
-            whole &= legend_column(pm, column, part, (columns > 1, lead), map, &opts, ink, ppp, (pass, &mut undrawn));
+            let stop = legend_column(pm, column, part, (columns > 1, lead), map, &opts, ink, ppp, (pass, &mut undrawn));
+            if pass == Pass::Ink && stop < part.rows.len() {
+                dropped.extend(range.start + stop..range.end);
+            }
+            whole &= stop == part.rows.len();
             x = right + gap * ppp * close_up;
         }
     }
@@ -2099,14 +2145,16 @@ pub(super) fn legend_headed(
     // long label, as set, is drawn past the box, none of it left out. A fit measures its pictures
     // before closed-up columns narrow them, so its rows too are left out only as drawn.
     let too_tall = !rows.is_empty() && !whole;
+    let left_out = if too_tall { left_out_rows(m.rows, &dropped) } else { Vec::new() };
     let fitted = match fitted {
-        Some(f) => Fitted { too_tall, ..f },
+        Some(f) => Fitted { too_tall, left_out, ..f },
         None => Fitted {
             columns,
             size: opts.size,
             text_size: opts.text_size,
             too_wide: columns > 1 && beyond(across / ppp, r.width() / ppp, opts.size),
             too_tall,
+            left_out,
             starts,
         },
     };
@@ -2139,7 +2187,8 @@ pub(super) enum Pass {
 /// symbols' sides and heights, measured once). With `name_with_class`, a layer's name only with
 /// room for the class under it, as [`flow`] keeps them together. `lead` pixels left of it hold
 /// nothing, which its swatches may reach into. What of a class's details isn't drawn is counted in
-/// `undrawn`. Whether every row was drawn, whole.
+/// `undrawn`. The first of its rows it left undrawn, or their count when it drew them all: what a
+/// legend too tall for its box counts as lost.
 pub(super) fn legend_column(
     pm: &mut Canvas,
     r: Rect,
@@ -2150,7 +2199,7 @@ pub(super) fn legend_column(
     dark: Rgba,
     ppp: f32,
     (pass, undrawn): (Pass, &mut details::Undrawn),
-) -> bool {
+) -> usize {
     let mut y = r.y();
     let size = opts.size;
     let line = LEGEND_ROW * size * ppp;
@@ -2165,13 +2214,16 @@ pub(super) fn legend_column(
     let (swatch_in, label_in) = class_indents(!opts.names);
     let (swatch_in, label_in) = (swatch_in * size * ppp, label_in * size * ppp);
     let mut rows = m.rows.iter().zip(m.heights).zip(m.sides).zip(m.lines.iter().zip(m.below)).peekable();
+    // The rows' index as the iterator gives them, so a stop says which row it left first.
+    let mut at = 0usize;
     while let Some((((row, &row_height), &side), (lines, &below))) = rows.next() {
+        at += 1;
         if let LegendRow::Picture(p) = row {
             match &**p {
                 rustgis_tiles::cache::Payload::Image(pic) => match legend_picture(pm, r, y, pic, ppp * size, pass) {
                     Some((h, true)) => y += h,
                     // Cut at the bottom, or no room for it.
-                    _ => return false,
+                    _ => return at - 1,
                 },
                 _ => continue,
             }
@@ -2181,20 +2233,20 @@ pub(super) fn legend_column(
         // and a thousandth of a row's slack: a legend sized to its rows keeps the last one.
         let height = row_height * ppp;
         if y + height > r.bottom() + line * 1e-3 {
-            return false;
+            return at - 1;
         }
         // A WMS or WMTS layer's name only with room for some of its picture under it.
         if let (LegendRow::Head(_), Some((((LegendRow::Picture(p), _), _), _))) = (&row, rows.peek())
             && let rustgis_tiles::cache::Payload::Image(pic) = &**p
             && y + height + picture_scale(r, pic, ppp * size) > r.bottom() + line * 1e-3
         {
-            return false;
+            return at - 1;
         }
         if let (true, LegendRow::Head(_), Some(&(((next, &next_height), _), _))) = (name_with_class, &row, rows.peek())
             && matches!(next, LegendRow::Class(..) | LegendRow::Sizes(..) | LegendRow::Heat(..))
             && y + height + next_height * ppp > r.bottom() + line * 1e-3
         {
-            return false;
+            return at - 1;
         }
         // A heading (#5196) only with room for the first entry under it: a layer's name with the row
         // under that, of a WMS or WMTS legend picture one row of its pixels, as under a name alone,
@@ -2222,7 +2274,7 @@ pub(super) fn legend_column(
                 None => 0.0,
             };
             if y + height + first > r.bottom() + line * 1e-3 {
-                return false;
+                return at - 1;
             }
         }
         // An entry given more than it takes, as in one row, is drawn at its own height in the
@@ -2331,7 +2383,7 @@ pub(super) fn legend_column(
         }
         y += height;
     }
-    true
+    at
 }
 
 /// The pixels a legend picture's pixel takes in the legend `r`: a pixel a point, narrowed to fit

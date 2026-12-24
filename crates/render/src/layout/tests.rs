@@ -21,6 +21,7 @@ mod legend_halo;
 mod legend_headings;
 mod legend_heat;
 mod legend_hidden;
+mod legend_left_out;
 mod legend_levels;
 mod legend_own_patch;
 mod legend_patch;
