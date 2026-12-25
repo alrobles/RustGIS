@@ -1079,12 +1079,15 @@ impl Layer {
     /// or export reads. A refusal also closes the direct chunk paths until the schema is reconciled.
     pub fn open_saved_source(&mut self, defer_point_clouds: bool) -> Result<Option<rustgis_data::loss::Note>, String> {
         let Some(source) = &mut self.source else { return Ok(None) };
-        source.open_saved(&self.dataset.fields, defer_point_clouds)?;
+        source.open_saved_for_layer(&self.dataset.fields, defer_point_clouds)?;
         let Some(info) = self.source.as_ref().and_then(source::SourceLayer::info).filter(|info| info.format == "GeoJSON") else {
             return Ok(None);
         };
         match self.fields_from_source(&info.fields, info.format) {
             Ok(fields) => {
+                if let Some(source) = &mut self.source {
+                    source.record_saved_count_drop();
+                }
                 // Project repair checks any saved rows against the schema they were saved with.
                 // A normal linked project has no rows to check and can adopt the fields now.
                 if !self.dataset.features.is_empty() {

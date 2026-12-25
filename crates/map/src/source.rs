@@ -402,9 +402,10 @@ pub struct SourceLayer {
     /// and Reload Data to report when features have disappeared from a linked file (#5509).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_count: Option<u64>,
-    /// Whether `saved_count` has already been compared against an opening in this session.
-    /// Deserialized projects start `false` so the first successful open checks once; newly
-    /// constructed and reloaded sources start `true`.
+    /// Whether `saved_count` has already been compared against an opening that reported a count
+    /// in this session. Deserialized projects and `Default` start `false` so the first opening
+    /// with a known count checks once; constructors (`from_path`, `from_bytes`, database
+    /// constructors) and reloads start `true`.
     #[serde(skip)]
     pub(crate) saved_count_checked: bool,
 }
@@ -2505,7 +2506,8 @@ impl SourceLayer {
 
     /// Compares a newly opened linked source's count against `saved_count` once per deserialized
     /// project, returning a plain notice when features disappeared and updating `saved_count`.
-    /// Skips embedded uploads and live databases.
+    /// Keeps the check pending when the open reports no count; skips embedded uploads and live
+    /// databases.
     fn take_saved_count_drop_note(&mut self, current: Option<u64>) -> Option<rustgis_data::loss::Note> {
         if self.embedded.is_some() || self.is_database() {
             self.saved_count_checked = true;
@@ -2513,11 +2515,19 @@ impl SourceLayer {
         }
         let note =
             if !self.saved_count_checked { fewer_features_note(current, self.saved_count, "when the project was saved") } else { None };
-        self.saved_count_checked = true;
         if current.is_some() {
             self.saved_count = current;
+            self.saved_count_checked = true;
         }
         note
+    }
+
+    /// Records the one-time saved-count check for an already opened source after the owning
+    /// layer has accepted its schema.
+    pub(crate) fn record_saved_count_drop(&mut self) {
+        if let Some(note) = self.take_saved_count_drop_note(self.info().and_then(|i| i.count)) {
+            self.saw_read_notes(&[note]);
+        }
     }
 
     /// Installs only a successfully opened provenance conversion, preserving this layer's
@@ -2558,12 +2568,19 @@ impl SourceLayer {
 
     /// Opens a linked layer with its saved field order where the file supports name-based reads.
     pub(crate) fn open_for_fields(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
-        self.open_fields(fields, false, false)
+        self.open_fields(fields, false, false, false)
     }
 
     /// Restores a saved source, reopening point clouds off the frame when the session asks.
+    #[cfg(test)]
     pub(crate) fn open_saved(&mut self, fields: &[rustgis_data::Field], defer_point_clouds: bool) -> Result<(), String> {
-        self.open_fields(fields, true, defer_point_clouds)
+        self.open_fields(fields, true, defer_point_clouds, false)
+    }
+
+    /// Restores a saved source for a [`crate::Layer`], deferring the saved-count check on
+    /// synchronous GeoJSON opens until the layer accepts the file's schema.
+    pub(crate) fn open_saved_for_layer(&mut self, fields: &[rustgis_data::Field], defer_point_clouds: bool) -> Result<(), String> {
+        self.open_fields(fields, true, defer_point_clouds, true)
     }
 
     /// The DuckDB database file whose table this layer shows converted, when it shows a table of a
@@ -2725,7 +2742,13 @@ impl SourceLayer {
         name.is_some_and(rustgis_data::vpc::is_cloud_path)
     }
 
-    fn open_fields(&mut self, fields: &[rustgis_data::Field], restoring: bool, defer_point_clouds: bool) -> Result<(), String> {
+    fn open_fields(
+        &mut self,
+        fields: &[rustgis_data::Field],
+        restoring: bool,
+        defer_point_clouds: bool,
+        defer_geojson_count: bool,
+    ) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
         let _ = (restoring, defer_point_clouds);
         rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
@@ -2910,6 +2933,7 @@ impl SourceLayer {
             Ok(s) => {
                 let handle: Arc<dyn FeatureSource> = Arc::from(s);
                 let notes = handle.info().notes.clone();
+                let defer_count = defer_geojson_count && handle.info().format == "GeoJSON";
                 self.conversion_info = None;
                 self.handle = Some(handle);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2922,8 +2946,8 @@ impl SourceLayer {
                 self.opening_notes.clear();
                 self.opening_notes_said = None;
                 self.saw_read_notes(&notes);
-                if let Some(note) = self.take_saved_count_drop_note(self.info().and_then(|i| i.count)) {
-                    self.saw_read_notes(&[note]);
+                if !defer_count {
+                    self.record_saved_count_drop();
                 }
                 Ok(())
             }
@@ -3661,6 +3685,10 @@ impl SourceLayer {
             self.conversion_notes_said = copy.conversion_notes_said.take();
             self.opening_notes = std::mem::take(&mut copy.opening_notes);
             self.opening_notes_said = copy.opening_notes_said.take();
+            if copy.handle.is_some() {
+                self.saved_count = copy.saved_count;
+                self.saved_count_checked = copy.saved_count_checked;
+            }
             (self.login, self.schema_refused) = (copy.login, copy.schema_refused);
         }
     }
@@ -6087,5 +6115,50 @@ mod tests {
             inputs.iter().any(|f| f.path.ends_with("survey.vpc") && f.incomplete.is_some()),
             "expected incomplete tile marker in provenance: {inputs:?}"
         );
+    }
+
+    #[test]
+    fn take_saved_count_drop_note_keeps_check_pending_when_count_is_unknown() {
+        let mut src = super::SourceLayer { path: Some("pts.fgb".into()), saved_count: Some(5), ..Default::default() };
+        assert!(src.take_saved_count_drop_note(None).is_none());
+        assert_eq!(src.saved_count, Some(5));
+        assert!(!src.saved_count_checked);
+
+        let note = src.take_saved_count_drop_note(Some(4)).expect("expected drop note once count is known");
+        assert!(note.loss.is_none());
+        assert_eq!(note.text, "4 features, 5 when the project was saved");
+        assert_eq!(src.saved_count, Some(4));
+        assert!(src.saved_count_checked);
+
+        assert!(src.take_saved_count_drop_note(Some(2)).is_none());
+        assert_eq!(src.saved_count, Some(2));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn take_open_transfers_saved_count_state() {
+        let dir = Dir::new("5509-take-open-saved-count");
+        let geojson = dir.0.join("pts.geojson");
+        let features: Vec<serde_json::Value> = (0..4)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "Feature",
+                    "properties": {"id": i as i64},
+                    "geometry": {"type": "Point", "coordinates": [i as f64, 1.0]}
+                })
+            })
+            .collect();
+        std::fs::write(&geojson, serde_json::json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+
+        let mut live = super::SourceLayer { path: Some(geojson.display().to_string()), saved_count: Some(5), ..Default::default() };
+        let mut copy = live.clone();
+        copy.open_saved(&[], false).unwrap();
+        assert_eq!(copy.saved_count, Some(4));
+        assert!(copy.saved_count_checked);
+
+        live.take_open(&mut copy);
+        assert!(live.is_open());
+        assert_eq!(live.saved_count, Some(4));
+        assert!(live.saved_count_checked);
     }
 }

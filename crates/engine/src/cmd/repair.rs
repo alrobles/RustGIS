@@ -442,7 +442,7 @@ fn install(s: &mut Session, prepared: Prepared, reloading: bool) -> Result<(), S
             super::gpkg::kind_kept(&l.name, &l.dataset, &dataset)?;
             let l = s.map_mut().layer_mut(id).ok_or("the layer no longer exists")?;
             notes.extend(l.removed_source_fields_note(&dataset.fields).map(rustgis_data::loss::Note::plain));
-            let before = u64::try_from(l.dataset.features.len()).ok();
+            let before = u64::try_from(prior.versions.len()).ok();
             let now = u64::try_from(dataset.features.len()).ok();
             let when = if reloading { "before reloading" } else { "before" };
             notes.extend(rustgis_map::source::fewer_features_note(now, before, when));
