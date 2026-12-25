@@ -1024,7 +1024,7 @@ impl Layer {
 
     /// The credit the layer's file gives: a raster's Copyright tag.
     pub fn file_credit(&self) -> Option<&str> {
-        let data = self.raster.as_ref().and_then(|r| r.data.as_ref())?;
+        let data = self.raster.as_ref().and_then(|r| r.preview_ok("reading the file's copyright metadata"))?;
         data.copyright.as_deref().map(str::trim).filter(|c| !c.is_empty())
     }
 
@@ -8134,7 +8134,7 @@ mod tests {
         let Geometry::Line(parts) = &thinned else { panic!("a line") };
         assert_eq!((parts[0][0], *parts[0].last().unwrap()), (run[0], *run.last().unwrap()));
         // An edit: the cache is made again, still its rows.
-        l.dataset.features.set_geometry(0, Some(Geometry::Line(vec![run[..2].to_vec()])));
+        l.dataset.features.set_geometry(0, Some(Geometry::Line(vec![run[..2].to_vec()])), &mut rustgis_data::ZmDrops::default());
         l.touch_geometry();
         assert!(!l.is_cached("utm"));
         assert!(l.projected_cache().is_empty(), "the rows aren't paired with extents made before the edit");
@@ -8248,7 +8248,7 @@ mod tests {
         assert_eq!(copy.projected().len(), 1);
         assert!(copy.display_cache().is_none());
         assert_eq!(lod::vertices(copy.projected_cache().get(0).unwrap()), lod::THIN_ABOVE + 1000);
-        l.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(11.5, 48.7))));
+        l.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(11.5, 48.7))), &mut rustgis_data::ZmDrops::default());
         assert!(l.display_cache().is_none());
         assert!(!l.prepare_display(&flat, 24_000.0, false));
         l.dataset.features = original.clone();
@@ -8277,7 +8277,7 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&live.projected, &worker.projected));
         assert_eq!(live.dataset.features.value(0, 0), &rustgis_data::Value::Int(2));
 
-        live.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(12.0, 48.7))));
+        live.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(12.0, 48.7))), &mut rustgis_data::ZmDrops::default());
         assert!(!live.is_cached("mercator"));
         assert!(!live.adopt_cache(&worker));
     }
@@ -8315,7 +8315,11 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&target.projected, &other.projected));
         assert_eq!(other.projected_cache().get(0), target.projected_cache().get(0));
         // A changed geometry is drawn as it is now, from a copy of its own.
-        joined.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(3_514_768.5, 5_406_965.4))));
+        joined.dataset.features.set_geometry(
+            0,
+            Some(Geometry::Point(Coord::new(3_514_768.5, 5_406_965.4))),
+            &mut rustgis_data::ZmDrops::default(),
+        );
         joined.projected();
         assert!(!std::sync::Arc::ptr_eq(&target.projected, &joined.projected));
         assert_ne!(joined.projected_cache().get(0), target.projected_cache().get(0));
@@ -9565,9 +9569,13 @@ mod tests {
             // Shapes moved, added and removed: their boxes are those of the new ones.
             let l = m.layer_mut(id).unwrap();
             let far = Coord::new(-40.0, -10.0);
-            l.dataset.features.set_geometry(0, Some(Geometry::Point(far)));
-            l.dataset.features.set_geometry(4, None);
-            l.dataset.features.set_geometry(8, Some(Geometry::Line(vec![vec![far, Coord::new(-39.0, -10.0)]])));
+            l.dataset.features.set_geometry(0, Some(Geometry::Point(far)), &mut rustgis_data::ZmDrops::default());
+            l.dataset.features.set_geometry(4, None, &mut rustgis_data::ZmDrops::default());
+            l.dataset.features.set_geometry(
+                8,
+                Some(Geometry::Line(vec![vec![far, Coord::new(-39.0, -10.0)]])),
+                &mut rustgis_data::ZmDrops::default(),
+            );
             l.touch_geometry();
             let at = m.flat().forward(far).unwrap();
             assert_eq!(m.hits_at(at, 1.0, 1e6, |_| true, false, 10), vec![(id, 8), (id, 0)], "{code}");
@@ -9597,9 +9605,13 @@ mod tests {
             // An edit makes the boxes anew, and the index with them.
             let l = m.layer_mut(id).unwrap();
             let far = Coord::new(-40.0, -10.0);
-            l.dataset.features.set_geometry(0, Some(Geometry::Point(far)));
-            l.dataset.features.set_geometry(4, None);
-            l.dataset.features.set_geometry(8, Some(Geometry::Line(vec![vec![far, Coord::new(-39.0, -10.0)]])));
+            l.dataset.features.set_geometry(0, Some(Geometry::Point(far)), &mut rustgis_data::ZmDrops::default());
+            l.dataset.features.set_geometry(4, None, &mut rustgis_data::ZmDrops::default());
+            l.dataset.features.set_geometry(
+                8,
+                Some(Geometry::Line(vec![vec![far, Coord::new(-39.0, -10.0)]])),
+                &mut rustgis_data::ZmDrops::default(),
+            );
             l.touch_geometry();
             let at = m.flat().forward(far).unwrap();
             assert_eq!(m.hits_at(at, 1.0, 1e6, |_| true, false, 10), vec![(id, 8), (id, 0)], "{code}");
@@ -9639,7 +9651,7 @@ mod tests {
         // Boxes made again while one is packed: that one goes, and one is packed for the new ones.
         let edit = |m: &mut Map, k: f64| {
             let l = m.layer_mut(id).unwrap();
-            l.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(-50.0 + k, -20.0))));
+            l.dataset.features.set_geometry(0, Some(Geometry::Point(Coord::new(-50.0 + k, -20.0))), &mut rustgis_data::ZmDrops::default());
             l.touch_geometry();
             l.projected_in(&flat, &key);
         };
