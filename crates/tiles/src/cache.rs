@@ -3645,7 +3645,11 @@ mod native {
             let ceiling = if self.public_only { Reach::Public } else { Reach::Local };
             let all = self.inner.resolve(uri, config, timeout)?;
             let mut kept = self.empty();
-            for a in all.iter().filter(|a| crate::address::ip_reach(a.ip()).within(ceiling)) {
+            // IPv4 first: ureq only tries another address while connecting, so a dual-stack host
+            // whose IPv6 connection opens and then stalls (a path MTU black hole) would use the
+            // whole time limit without ever trying its IPv4 address (#5665).
+            let reachable = |v4: bool| all.iter().filter(move |a| a.is_ipv4() == v4 && crate::address::ip_reach(a.ip()).within(ceiling));
+            for a in reachable(true).chain(reachable(false)) {
                 kept.push(*a);
             }
             if kept.is_empty() {
@@ -3700,6 +3704,38 @@ mod native {
                 }
             }
         }
+    }
+
+    /// Dual-stack answers put every IPv4 address before every IPv6 one, keeping each family's
+    /// order, so a stalled IPv6 connection leaves IPv4 to be tried (#5665).
+    #[cfg(test)]
+    #[test]
+    fn mixed_dns_destinations_try_ipv4_before_ipv6() {
+        use std::net::IpAddr;
+        use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+        #[derive(Debug)]
+        struct Answer;
+        impl Resolver for Answer {
+            fn resolve(
+                &self,
+                _: &ureq::http::Uri,
+                _: &ureq::config::Config,
+                _: ureq::unversioned::transport::NextTimeout,
+            ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+                let mut all = self.empty();
+                for address in ["[2001:db8::1]:80", "203.0.113.1:80", "[2001:db8::2]:80", "203.0.113.2:80", "[::1]:80", "127.0.0.1:80"] {
+                    all.push(address.parse().unwrap());
+                }
+                Ok(all)
+            }
+        }
+        let uri = "http://mixed-dns.example/".parse().unwrap();
+        let config = config_builder(std::time::Duration::from_secs(1)).build();
+        let kept = CheckedResolver { inner: Answer, public_only: false }.resolve(&uri, &config, Default::default()).unwrap();
+        let got: Vec<IpAddr> = kept.iter().map(|a| a.ip()).collect();
+        let expected: Vec<IpAddr> =
+            ["203.0.113.1", "203.0.113.2", "127.0.0.1", "2001:db8::1", "2001:db8::2", "::1"].iter().map(|a| a.parse().unwrap()).collect();
+        assert_eq!(got, expected);
     }
 
     thread_local! {
