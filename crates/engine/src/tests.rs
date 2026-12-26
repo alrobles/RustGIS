@@ -48089,6 +48089,16 @@ fn a_model_changed_while_running_is_refused_instead_of_running_on_the_window_thr
     let err = ahead.refresh_table_input(&mut s).err().unwrap();
     assert!(err.contains("changed while its run was under way"), "{err}");
 
+    // 2b. Queued ReadAhead whose saved model is unchanged still passes refresh_table_input and lands.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Pipe", "graph": graph(1000, "Rings")})).unwrap();
+    let ahead = read_ahead(&mut s, "model.run", &json!({"name": "Pipe"})).unwrap();
+    let ahead = ahead.refresh_table_input(&mut s).unwrap();
+    let read = ahead.run(&Control::stoppable()).unwrap();
+    read_land(&mut s, read).unwrap();
+    assert!(s.tools_taken > 0);
+    assert!(s.map().layer_by_name("Rings").is_some());
+
     // 3. Named steps model replaced while running.
     let mut s = session();
     s.run("model.new", &json!({"name": "Steps", "steps": [{"tool": "buffer", "params": {"input": "Points", "distance": 1000}}]})).unwrap();
@@ -48117,6 +48127,16 @@ fn a_model_changed_while_running_is_refused_instead_of_running_on_the_window_thr
     assert!(err.contains("now the last model"), "{err}");
     assert_eq!(s.tools_taken, 0);
     assert!(s.map().layer_by_name("FirstOut").is_none() && s.map().layer_by_name("SecondOut").is_none());
+
+    // 5b. Unnamed model.run when the targeted last model is renamed while running.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "First", "graph": graph(1000, "FirstOut")})).unwrap();
+    let read = read_ahead(&mut s, "model.run", &json!({})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("model.save", &json!({"name": "First", "rename": "Renamed", "graph": graph(1000, "FirstOut")})).unwrap();
+    let err = read_land(&mut s, read).unwrap_err();
+    assert!(err.contains("is no longer the last model"), "{err}");
+    assert_eq!(s.tools_taken, 0);
+    assert!(s.map().layer_by_name("FirstOut").is_none());
 
     // 6. Named model replaced with an imported (untrusted) model of identical graph.
     let mut s = session();
@@ -48150,6 +48170,30 @@ fn a_model_changed_while_running_is_refused_instead_of_running_on_the_window_thr
     assert!(s.map().layer_by_name("PreBuf").is_none(), "earlier gp.run step must roll back");
     assert!(s.map().layer_by_name("PipeOut").is_none());
     assert!(s.project.gp_history.is_empty());
+
+    // 9. script.run still refuses a changed nested model after an earlier tool falls back due to
+    // a selection change, rolling back the live tool's output too.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Pipe", "graph": graph(1000, "PipeOut")})).unwrap();
+    let read = read_ahead(&mut s, "script.run", &json!({"script": script})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("select.all", &json!({"layer": "Points"})).unwrap();
+    s.run("model.save", &json!({"name": "Pipe", "graph": graph(4000, "PipeOut")})).unwrap();
+    let err = read_land(&mut s, read).unwrap_err();
+    assert!(err.contains("changed while its run was under way"), "{err}");
+    assert_eq!(s.tools_taken, 0, "selection change forced the earlier tool to fall back");
+    assert!(s.map().layer_by_name("PreBuf").is_none(), "earlier live gp.run step must roll back");
+    assert!(s.map().layer_by_name("PipeOut").is_none());
+    assert!(s.project.gp_history.is_empty());
+
+    // 10. script.run still preserves selection-change fallback when the nested model did not change.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Pipe", "graph": graph(1000, "PipeOut")})).unwrap();
+    let read = read_ahead(&mut s, "script.run", &json!({"script": script})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("select.all", &json!({"layer": "Points"})).unwrap();
+    read_land(&mut s, read).unwrap();
+    assert_eq!(s.tools_taken, 0, "selection change forced tools to run live");
+    assert!(s.map().layer_by_name("PreBuf").is_some());
+    assert!(s.map().layer_by_name("PipeOut").is_some());
 }
 
 /// A long command stops when it is cancelled while it runs (#1562): every command the app runs

@@ -320,7 +320,7 @@ impl ReadAhead {
         if let Some(prepared) = &self.model {
             let current = super::workflows::resolved_project_model(s, params);
             if current != *prepared {
-                return Err(super::workflows::model_changed_error(prepared, &current));
+                return Err(super::workflows::model_changed_error(prepared.as_ref(), current.as_ref(), &s.project.models));
             }
         }
         if let Some(preview) = &self.preview {
