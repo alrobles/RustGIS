@@ -219,9 +219,9 @@ pub fn commands() -> Vec<C> {
             let read: Vec<(Value, (usize, usize))> = profiled.iter().map(|l| profile_on(&r, samples, l)).collect::<Result<_, _>>()?;
             // The lines past the first 50 get no profile, and that is said (#1896).
             if total_usable > MAX_PROFILED_LINES {
-                s.notify(
-                    format!("Profile Along Selected Lines: the first {MAX_PROFILED_LINES} of the {total_usable} lines are profiled"),
-                    false,
+                s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedOverLimit,
+                    format!("Profile Along Selected Lines: the first {MAX_PROFILED_LINES} of the {total_usable} lines are profiled").into(),
                 );
             }
             say_profile_samples(s, "Profile Along Selected Lines", clamped_samples);
@@ -825,27 +825,33 @@ fn count_remaining_lines(
     lines: Vec<Vec<Coord>>,
     mut total_usable: usize,
     mut unplaced: usize,
-    converted: Vec<(String, String)>,
+    mut converted: Vec<(String, String)>,
     features: &rustgis_data::Features,
     to: &rustgis_data::raster::Reprojection,
     tail: &[usize],
 ) -> Result<PinnedLines, String> {
-    for (i, r) in tail.iter().enumerate() {
-        if i % 1024 == 0 {
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let _ = rustgis_data::raster::crs::take_approximated();
+    let res = rustgis_data::raster::crs::on_worker(|| {
+        for (i, r) in tail.iter().enumerate() {
+            if i % 1024 == 0 {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            }
+            let Some(f) = features.row(*r) else { continue };
+            let Some(g) = f.geometry().filter(|g| matches!(g, Geometry::Line(_))) else { continue };
+            let Some(g) = rustgis_data::Dataset::converted_to_lonlat(to, g) else {
+                unplaced += 1;
+                continue;
+            };
+            if let Geometry::Line(parts) = &*g
+                && parts.iter().flatten().take(2).count() >= 2
+            {
+                total_usable += 1;
+            }
         }
-        let Some(f) = features.row(*r) else { continue };
-        let Some(g) = f.geometry().filter(|g| matches!(g, Geometry::Line(_))) else { continue };
-        let Some(g) = rustgis_data::Dataset::converted_to_lonlat(to, g) else {
-            unplaced += 1;
-            continue;
-        };
-        if let Geometry::Line(parts) = &*g
-            && parts.iter().flatten().take(2).count() >= 2
-        {
-            total_usable += 1;
-        }
-    }
+        Ok::<_, String>(())
+    });
+    converted.extend(rustgis_data::raster::crs::take_approximated());
+    res?;
     Ok(PinnedLines { lines, total_usable, unplaced, converted })
 }
 

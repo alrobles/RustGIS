@@ -2155,8 +2155,9 @@ fn a_profile_along_lines_keeps_its_selection_when_the_map_selection_changes_duri
         for new_sel in [vec![1], Vec::new()] {
             set_sel(&mut s, "route", vec![0]);
             let mark = s.notice_mark();
-            let read = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&crate::analysis::control::Control::new()).unwrap();
+            let ahead = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap();
             set_sel(&mut s, "route", new_sel.clone());
+            let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
             let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
             assert!(top(&out) > 140.0, "{command} new_sel={new_sel:?}: expected pinned wall row, got {}", top(&out));
             assert_eq!(losses(&s, mark), Vec::<String>::new(), "{command} new_sel={new_sel:?}");
@@ -2168,9 +2169,9 @@ fn a_profile_along_lines_keeps_its_selection_when_the_map_selection_changes_duri
         let p = json!({"layer": "dem", "lines": "route", "row": 0, "samples": 2048});
         set_sel(&mut s, "route", vec![0]);
         let mark = s.notice_mark();
-        let read =
-            crate::cmd::reads::read_ahead(&mut s, "profile.alongLine", &p).unwrap().run(&crate::analysis::control::Control::new()).unwrap();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongLine", &p).unwrap();
         set_sel(&mut s, "route", vec![1]);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
         let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
         assert!(top(&out) > 140.0, "explicit row: expected pinned wall row, got {}", top(&out));
         assert_eq!(losses(&s, mark), Vec::<String>::new(), "explicit row");
@@ -2181,8 +2182,7 @@ fn a_profile_along_lines_keeps_its_selection_when_the_map_selection_changes_duri
         let p = json!({"layer": "dem", "lines": "route", "samples": 2048});
         set_sel(&mut s, "route", vec![0]);
         let mark = s.notice_mark();
-        let read =
-            crate::cmd::reads::read_ahead(&mut s, "profile.alongLine", &p).unwrap().run(&crate::analysis::control::Control::new()).unwrap();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongLine", &p).unwrap();
         let flat_geom = rustgis_data::Geometry::Line(vec![vec![
             r.transformer().to_lonlat(rustgis_geom::Coord::new(500_005.0 + 10.0 * 50.0, 5_444_875.0)).unwrap(),
             r.transformer().to_lonlat(rustgis_geom::Coord::new(500_005.0 + 10.0 * 250.0, 5_444_875.0)).unwrap(),
@@ -2190,6 +2190,7 @@ fn a_profile_along_lines_keeps_its_selection_when_the_map_selection_changes_duri
         let l = s.map_mut().layers.iter_mut().find(|l| l.name == "route").unwrap();
         let mut drops = rustgis_data::ZmDrops::default();
         l.dataset.features.set_geometry(0, Some(flat_geom), &mut drops);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
         let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
         assert!(top(&out) > 140.0, "edited geometry: expected pinned wall row, got {}", top(&out));
         assert_eq!(losses(&s, mark), Vec::<String>::new(), "edited geometry");
@@ -2213,19 +2214,20 @@ fn a_profile_along_lines_keeps_its_selection_when_the_map_selection_changes_duri
         set_sel(&mut s, "many", (0..51).collect());
         let p = json!({"layer": "dem", "lines": "many", "samples": 2048});
         let mark = s.notice_mark();
-        let read = crate::cmd::reads::read_ahead(&mut s, "profile.alongSelected", &p)
-            .unwrap()
-            .run(&crate::analysis::control::Control::new())
-            .unwrap();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongSelected", &p).unwrap();
         set_sel(&mut s, "many", vec![1]);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
         let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
         assert_eq!(out.as_array().map(Vec::len), Some(50));
         assert!(top(&out) > 140.0, "51 lines: expected pinned wall row, got {}", top(&out));
         assert_eq!(losses(&s, mark), Vec::<String>::new(), "51 lines");
         assert!(
-            s.notices_since(mark).iter().any(|n| n.text == "Profile Along Selected Lines: the first 50 of the 51 lines are profiled"),
-            "missing 50-of-51 notice: {:?}",
-            s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>()
+            s.notices_since(mark).iter().any(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedOverLimit)
+                    && n.text == "Profile Along Selected Lines: the first 50 of the 51 lines are profiled"
+            }),
+            "missing 50-of-51 loss notice: {:?}",
+            s.notices_since(mark).iter().map(|n| (n.loss(), &n.text)).collect::<Vec<_>>()
         );
     }
 
@@ -2255,15 +2257,18 @@ fn a_profile_along_lines_keeps_its_selection_when_the_map_selection_changes_duri
         set_sel(&mut s, "unplaced_many", (0..51).collect());
         let p = json!({"layer": "dem", "lines": "unplaced_many", "samples": 2048});
         let mark = s.notice_mark();
-        let read = crate::cmd::reads::read_ahead(&mut s, "profile.alongSelected", &p)
-            .unwrap()
-            .run(&crate::analysis::control::Control::new())
-            .unwrap();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "profile.alongSelected", &p).unwrap();
         set_sel(&mut s, "unplaced_many", vec![1]);
+        let read = ahead.run(&crate::analysis::control::Control::new()).unwrap();
         let out = crate::cmd::reads::read_land(&mut s, read).unwrap();
         assert_eq!(out.as_array().map(Vec::len), Some(50));
         assert!(top(&out) > 140.0, "unplaced tail: expected pinned wall row, got {}", top(&out));
         assert_eq!(losses(&s, mark), Vec::<String>::new(), "unplaced tail");
+        assert!(
+            s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::DroppedOverLimit)),
+            "unexpected over-limit notice for 50 usable lines: {:?}",
+            s.notices_since(mark).iter().map(|n| (n.loss(), &n.text)).collect::<Vec<_>>()
+        );
         assert!(
             s.notices_since(mark).iter().any(|n| {
                 n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult)
