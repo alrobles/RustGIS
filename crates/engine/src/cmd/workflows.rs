@@ -1973,6 +1973,44 @@ fn run_model(s: &mut Session, p: &Value) -> CmdResult {
 const MODEL_AHEAD: &str = "model.run";
 
 #[cfg(not(target_arch = "wasm32"))]
+/// A saved project model and its trust bit captured before background work runs (#5877).
+#[derive(Clone, PartialEq)]
+pub(crate) struct PreparedModel {
+    model: Model,
+    trusted: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Resolves the saved project model targeted by `p` (ignoring inline `"graph"` runs).
+pub(crate) fn resolved_project_model(s: &Session, p: &Value) -> Option<PreparedModel> {
+    if p.get("graph").is_some_and(|g| !g.is_null()) {
+        return None;
+    }
+    let model = match ps(p, "name") {
+        Some(n) => s.project.models.iter().find(|m| m.name.eq_ignore_ascii_case(n))?,
+        None => s.project.models.last()?,
+    };
+    Some(PreparedModel { model: model.clone(), trusted: s.item_trusted("model", &model.name) })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Explains why a prepared saved-model run can no longer land or start (#5877).
+pub(crate) fn model_changed_error(prepared: &Option<PreparedModel>, live: &Option<PreparedModel>) -> String {
+    match (prepared, live) {
+        (Some(was), Some(now)) if !was.model.name.eq_ignore_ascii_case(&now.model.name) => {
+            format!(
+                "another model ('{}') is now the last model while '{}' was running: run the model again",
+                now.model.name, was.model.name
+            )
+        }
+        (Some(was), None) => format!("model '{}' was removed or renamed while its run was under way: run it again", was.model.name),
+        (Some(was), Some(_)) => format!("model '{}' changed while its run was under way: run it again", was.model.name),
+        (None, Some(now)) => format!("model '{}' was added while its run was under way: run it again", now.model.name),
+        (None, None) => "the model changed while its run was under way: run it again".into(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// The key of a script's tools run ahead ([`ahead_on_copy`]).
 const SCRIPT_AHEAD: &str = "script.run";
 
@@ -2283,6 +2321,17 @@ fn runs_on_a_copy(s: &Session, id: &str, params: &Value) -> bool {
 }
 
 fn run_model_here(s: &mut Session, p: &Value) -> CmdResult {
+    #[cfg(not(target_arch = "wasm32"))]
+    if p.get("graph").is_none_or(Value::is_null) {
+        let current = resolved_project_model(s, p);
+        if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))) {
+            super::gp::record_read(s, MODEL_AHEAD, p, current);
+        } else if let Some(prepared) = super::gp::take_read::<Option<PreparedModel>>(s, MODEL_AHEAD, p)?
+            && prepared != current
+        {
+            return Err(model_changed_error(&prepared, &current));
+        }
+    }
     // A model saved as steps runs as steps: `%n` may stand anywhere in them, and inputs may be files.
     if p.get("graph").is_none_or(Value::is_null) {
         let model = match ps(p, "name") {
